@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.142.0-7
+
+**Upstream Sync: Argon2 Password KDF Builtins (RFC 9106).**
+- **Argon2 KDF Builtins:** Added `argon2d`, `argon2i`, and `argon2id` built-in functions `(bytes, bytes, int, int, int, int) -> bytes` implementing RFC 9106 password hashing with Blake2b + BlaMka. Enables reading and generating KDBX4 databases (KeePassXC / Vaultwarden) natively without external OpenSSL dependency for Argon2.
+- **Parity & Selfhost:** Synchronized with selfhost compiler (`cgbuiltin.src`, `checkgen.src`, `cgprelude.src`) and added reference vector test suite.
+
 ## v0.142.0-6
 
 **Upstream Sync: Pure-MFL CalDAV Client & Multi-Assign Ownership Tracking.**
