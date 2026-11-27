@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.146.0-1
+
+**Upstream Sync (v0.146.0) + Fork Memory Safety & Runtime Optimizations.**
+- **Upstream Sync:** Merged `v0.143.0` through `v0.146.0` (function values, `json_valid`, `--target android-lib`, vendored C libs, HTTP/WebSocket hardening, and FFI string managed-memory copy).
+- **Fork Features Preserved:** Compile-time ownership & liveness tracking (`OWN002`, drop-on-last-use), compile-time loop OOM guard (`OOM001`), runtime arena/tip-rewind optimizations, and recursive multi-file project resolution (`machin build .` / `machin run .`).
+
 ## v0.142.0-7
 
 **Upstream Sync: Argon2 Password KDF Builtins (RFC 9106).**

@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.146.0
+Version 0.146.0-1 (Upstream v0.146.0 + Ownership/OOM Memory Safety)
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
