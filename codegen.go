@@ -241,7 +241,12 @@ const (
 	targetNative  = "native"
 	targetWasm    = "wasm"
 	targetWindows = "windows"
+	// targetAndroidLib is a shared library inside a host app (androidlib.go).
+	targetAndroidLib = "android-lib"
 )
+
+// library: the program is a guest in a host process (see MFL_LIBRARY).
+func (g *cgen) library() bool { return g.target == targetAndroidLib }
 
 func (g *cgen) wasm() bool    { return g.target == targetWasm }
 func (g *cgen) windows() bool { return g.target == targetWindows }
@@ -746,7 +751,7 @@ static void mfl_sleep(int64_t ms) {
    Scalar elements need neither and are a plain memcpy. */
 static char* mfl_dup_arena(const char* s, size_t n); /* defined later in the runtime */
 typedef struct { uint8_t* data; int64_t len; } mfl_bytes;
-typedef struct mfl_cnode { struct mfl_cnode* next; void* data; const char* gid; } mfl_cnode;
+typedef struct mfl_cnode { struct mfl_cnode* next; void* data; uint64_t sender; } mfl_cnode;
 typedef struct {
     pthread_mutex_t mu; pthread_cond_t cnd;
     mfl_cnode *head, *tail; int64_t es; int closed;
@@ -840,6 +845,44 @@ static void mfl_chan_close(mfl_chan* c) {
     pthread_mutex_unlock(&c->mu);
     mfl_dl_note(); /* a close lets parked receivers drain — channel progress */
     mfl_rr_exit();
+}
+/* chan_free: hand a channel's memory back (#724). Channels are malloc'd and
+   were never freed anywhere — not even close() — so a program that keeps
+   making channels grew without bound (~156 bytes each). Queued messages are
+   discarded with it: each node's payload is freed, including the frozen
+   (malloc'd) string/bytes copies a string-mode element carries at its stroff
+   offsets; a JSON-mode element's payload is one malloc'd string.
+
+   THE CHANNEL MUST NOT BE USED AFTERWARDS — this is free(), not a hint. In
+   particular no other goroutine may hold it: a receiver blocked in
+   mfl_chan_recv2, or any later send/recv/close, dereferences freed memory.
+   chan_free is for a channel whose references are all local and done — the
+   per-iteration make(chan) of a long-running loop. */
+static void mfl_chan_free(mfl_chan* c) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    mfl_cnode* n = c->head;
+    while (n) {
+        mfl_cnode* nx = n->next;
+        if (c->nstr > 0) { /* string mode: n->data holds frozen malloc'd strings */
+            for (int i = 0; i < c->nstr; i++) {
+                if (c->stroff[i] < 0) { /* bytes field: -(1+offset) */
+                    mfl_bytes* b = (mfl_bytes*)((char*)n->data + (-c->stroff[i] - 1));
+                    free(b->data);
+                } else {
+                    char** p = (char**)((char*)n->data + c->stroff[i]);
+                    free(*p);
+                }
+            }
+        }
+        free(n->data); free(n); n = nx;
+    }
+    c->head = c->tail = NULL;
+    pthread_mutex_unlock(&c->mu);
+    pthread_mutex_destroy(&c->mu);
+    pthread_cond_destroy(&c->cnd);
+    free(c->stroff);
+    free(c);
 }
 /* ---- record/replay (Phase 0 spike) ------------------------------------------
    SOUND because the program is proved data-race-free: the only inter-goroutine
@@ -1040,7 +1083,102 @@ static void mfl_rr_finish(void) {
    emit a structured causal report an agent reads instead of reproduces -- the
    panicking goroutine, the message, the schedule position, and the causal chain
    (the sequence of channel-op goroutines that led to the crash). */
+#ifdef MFL_LIBRARY
+/* ---- library mode (--target android-lib) ----------------------------------
+   The program is a guest in someone else's process, so a panic must not exit it.
+   Every thread running MFL (a host call, or a goroutine) has a trap to return
+   to. A "scope" is one host call plus every goroutine it transitively starts. */
+#include <setjmp.h>
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+/* The host picks the process locale (a JVM adopts the user's), and libc follows
+   it: [a-z] matches é, a double prints as 2,5, "1.5" parses as 1. MFL runs in
+   "C", as a standalone program does: uselocale changes only the calling thread,
+   so each call and goroutine switches itself and the host never notices. */
+static locale_t mfl_c_locale;
+static pthread_once_t mfl_c_locale_once = PTHREAD_ONCE_INIT;
+static void mfl_c_locale_init(void) { mfl_c_locale = newlocale(LC_ALL_MASK, "C", (locale_t)0); }
+static locale_t mfl_enter_c_locale(void) { /* returns what to restore */
+    pthread_once(&mfl_c_locale_once, mfl_c_locale_init);
+    return mfl_c_locale ? uselocale(mfl_c_locale) : (locale_t)0;
+}
+static void mfl_leave_c_locale(locale_t prev) { if (prev) uselocale(prev); }
+static _Thread_local jmp_buf* mfl_trap = NULL; /* set on host calls and goroutines */
+static _Thread_local char mfl_trap_msg[320];
+
+typedef struct mfl_waiting { struct mfl_waiting *next, *prev; mfl_chan* c; } mfl_waiting;
+typedef struct {
+    pthread_mutex_t mu;
+    int refs;           /* the host call + each live goroutine */
+    int active;         /* the host call has not returned yet */
+    int failed;         /* a goroutine panicked while it was active */
+    char msg[256];      /* the first such panic */
+    mfl_waiting* waiting; /* scope members parked (or about to park) on a channel */
+} mfl_scope;
+static _Thread_local mfl_scope* mfl_scope_cur = NULL;
+
+/* panics nobody is waiting for: the call that started the goroutine is gone */
+static pthread_mutex_t mfl_bg_mu = PTHREAD_MUTEX_INITIALIZER;
+static char mfl_bg_msg[256];
+static int64_t mfl_bg_count = 0;
+
+static mfl_scope* mfl_scope_new(void) {
+    mfl_scope* s = (mfl_scope*)calloc(1, sizeof(mfl_scope));
+    if (s) { pthread_mutex_init(&s->mu, NULL); s->refs = 1; s->active = 1; }
+    return s;
+}
+static mfl_scope* mfl_scope_retain(mfl_scope* s) { if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED); return s; }
+static void mfl_scope_release(mfl_scope* s) {
+    if (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) { pthread_mutex_destroy(&s->mu); free(s); }
+}
+static int mfl_scope_broken(void) { return mfl_scope_cur && __atomic_load_n(&mfl_scope_cur->failed, __ATOMIC_ACQUIRE); }
+
+/* Register BEFORE taking c->mu and unregister AFTER releasing it: the failing
+   goroutine takes s->mu then c->mu, so no member may hold them the other way. */
+static void mfl_scope_wait_begin(mfl_waiting* w, mfl_chan* c) {
+    mfl_scope* s = mfl_scope_cur;
+    if (!s) return;
+    w->c = c; w->prev = NULL;
+    pthread_mutex_lock(&s->mu);
+    w->next = s->waiting; if (w->next) w->next->prev = w; s->waiting = w;
+    pthread_mutex_unlock(&s->mu);
+}
+static void mfl_scope_wait_end(mfl_waiting* w) {
+    mfl_scope* s = mfl_scope_cur;
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    if (w->prev) w->prev->next = w->next; else s->waiting = w->next;
+    if (w->next) w->next->prev = w->prev;
+    pthread_mutex_unlock(&s->mu);
+}
+static void mfl_goroutine_panicked(const char* msg) {
+    mfl_scope* s = mfl_scope_cur;
+    if (s) {
+        pthread_mutex_lock(&s->mu);
+        if (s->failed) { pthread_mutex_unlock(&s->mu); return; } /* a knock-on of the first */
+        if (s->active) {
+            snprintf(s->msg, sizeof s->msg, "%s", msg);
+            __atomic_store_n(&s->failed, 1, __ATOMIC_RELEASE);
+            for (mfl_waiting* w = s->waiting; w; w = w->next) { /* wake: what they wait for may never come */
+                pthread_mutex_lock(&w->c->mu); pthread_cond_broadcast(&w->c->cnd); pthread_mutex_unlock(&w->c->mu);
+            }
+            pthread_mutex_unlock(&s->mu);
+            return;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    pthread_mutex_lock(&mfl_bg_mu);
+    snprintf(mfl_bg_msg, sizeof mfl_bg_msg, "%s", msg);
+    mfl_bg_count++;
+    pthread_mutex_unlock(&mfl_bg_mu);
+}
+#endif /* MFL_LIBRARY */
 static void mfl_panic(const char* msg) {
+#ifdef MFL_LIBRARY
+    if (mfl_trap) { snprintf(mfl_trap_msg, sizeof mfl_trap_msg, "%s", msg); _longjmp(*mfl_trap, 1); } /* no signal-mask save */
+#endif
     if (mfl_rr_mode != 0 && mfl_rr_json) {
         fputs("{\"panic\":\"", stderr);
         for (const char* p = msg; *p; p++) { if (*p == '"' || *p == '\\') fputc('\\', stderr); fputc(*p, stderr); }
@@ -1058,6 +1196,105 @@ static void mfl_panic(const char* msg) {
     }
     exit(1);
 }
+
+/* ---- --safe call-depth guard (#719) ----
+   A runaway recursion otherwise dies as a bare SIGSEGV, which also drops
+   buffered stdout; or, when cc -O2 turns it into a loop, never ends. Two
+   limits: stack headroom (frame sizes and thread stack sizes vary too much for
+   a count alone) and a depth count (a loop consumes no stack). MFL_MAX_DEPTH
+   overrides the count. Only --safe functions call mfl_enter. */
+static _Thread_local int64_t mfl_depth = 0;
+static _Thread_local uintptr_t mfl_stack_floor = 0; /* 0 = not measured, 1 = unknown */
+static int64_t mfl_max_depth = 1000000;
+static pthread_once_t mfl_max_depth_once = PTHREAD_ONCE_INIT;
+static void mfl_max_depth_init(void) {
+    const char* e = getenv("MFL_MAX_DEPTH");
+    if (e && atoll(e) > 0) mfl_max_depth = atoll(e);
+}
+static uintptr_t mfl_stack_floor_measure(void) {
+    char* low = NULL;
+    size_t size = 0;
+#if defined(__linux__)
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void* addr = NULL;
+        if (pthread_attr_getstack(&a, &addr, &size) == 0) low = (char*)addr;
+        pthread_attr_destroy(&a);
+    }
+#elif defined(__APPLE__)
+    size = pthread_get_stacksize_np(pthread_self());
+    low = (char*)pthread_get_stackaddr_np(pthread_self()) - size;
+#elif defined(_WIN32)
+    MEMORY_BASIC_INFORMATION mbi; /* the stack is one reservation; its base is the low end */
+    if (VirtualQuery(&mbi, &mbi, sizeof mbi)) {
+        low = (char*)mbi.AllocationBase;
+        size = (size_t)((char*)&mbi - low);
+    }
+#endif
+    if (!low) return 1;
+    size_t margin = size / 4 < 65536 ? size / 4 : 65536; /* room for runtime calls and the panic */
+    return (uintptr_t)low + margin;
+}
+static void mfl_stack_panic(const char* why) {
+    char b[160];
+    snprintf(b, sizeof b, "stack overflow (%s at call depth %lld)", why, (long long)mfl_depth);
+    mfl_panic(b);
+}
+static inline char mfl_enter(void) {
+    if (mfl_stack_floor == 0) {
+        pthread_once(&mfl_max_depth_once, mfl_max_depth_init);
+        mfl_stack_floor = mfl_stack_floor_measure();
+    }
+    if (++mfl_depth > mfl_max_depth) mfl_stack_panic("depth limit, see MFL_MAX_DEPTH,");
+    if ((uintptr_t)__builtin_frame_address(0) < mfl_stack_floor) mfl_stack_panic("out of stack space");
+    return 0;
+}
+static inline void mfl_leave(char* unused) { (void)unused; mfl_depth--; }
+#ifdef MFL_LIBRARY
+static void mfl_scope_abort(void) { /* a waiter in a failed scope gives up */
+    char b[300];
+    snprintf(b, sizeof b, "goroutine panicked: %s", mfl_scope_cur->msg);
+    mfl_panic(b);
+}
+/* The frame that calls _setjmp must not own what changes before the longjmp
+   (C leaves such locals indeterminate), so call state lives on the heap and a
+   goroutine body runs below this noinline guard. */
+static __attribute__((noinline)) void mfl_go_guard(void (*body)(void*), void* arg) {
+    mfl_arena* const arena = mfl_arena_cur;
+    jmp_buf jb;
+    if (_setjmp(jb)) { mfl_trap = NULL; mfl_depth = 0; mfl_arena_cur = arena; mfl_goroutine_panicked(mfl_trap_msg); return; }
+    mfl_trap = &jb;
+    body(arg);
+    mfl_trap = NULL;
+}
+typedef struct { mfl_arena arena; mfl_arena* prev_arena; jmp_buf* prev_trap; int64_t depth; mfl_scope *scope, *prev_scope; locale_t prev_locale; } mfl_call;
+static mfl_call* mfl_call_begin(jmp_buf* jb) {
+    mfl_call* c = (mfl_call*)calloc(1, sizeof(mfl_call));
+    mfl_scope* s = c ? mfl_scope_new() : NULL;
+    if (!s) { free(c); return NULL; }
+    c->prev_arena = mfl_arena_cur; c->prev_trap = mfl_trap; c->depth = mfl_depth;
+    c->scope = s; c->prev_scope = mfl_scope_cur;
+    c->prev_locale = mfl_enter_c_locale();
+    mfl_arena_cur = &c->arena; mfl_scope_cur = s; mfl_trap = jb;
+    return c;
+}
+/* Ends a call, however it ended. Returns the goroutine panic that happened
+   during it, or NULL. */
+static const char* mfl_call_end(mfl_call* c) {
+    static _Thread_local char failed[300];
+    const char* r = NULL;
+    pthread_mutex_lock(&c->scope->mu);
+    c->scope->active = 0;
+    if (c->scope->failed) { snprintf(failed, sizeof failed, "goroutine panicked: %s", c->scope->msg); r = failed; }
+    pthread_mutex_unlock(&c->scope->mu);
+    mfl_trap = c->prev_trap; mfl_depth = c->depth; mfl_scope_cur = c->prev_scope;
+    mfl_arena_cur = &c->arena; mfl_arena_free(&c->arena); mfl_arena_cur = c->prev_arena;
+    mfl_scope_release(c->scope);
+    mfl_leave_c_locale(c->prev_locale);
+    free(c);
+    return r;
+}
+#endif /* MFL_LIBRARY */
 
 /* runtime deadlock detector. machin channels are unbounded queues — a send
    never blocks — but a goroutine can never receive its OWN queued sends (#673),
@@ -1079,7 +1316,10 @@ static void* mfl_dl_watchdog(void* _p);
 __attribute__((constructor)) static void mfl_dl_init(void) { if (getenv("MFL_DL_STRICT")) mfl_dl_strict = 1; }
 static void mfl_dl_note(void)    { pthread_mutex_lock(&mfl_dl_mu); mfl_dl_gen++;  pthread_mutex_unlock(&mfl_dl_mu); }
 static void mfl_dl_spawn(void)   { pthread_mutex_lock(&mfl_dl_mu); mfl_dl_live++; pthread_mutex_unlock(&mfl_dl_mu); }
-static void mfl_dl_finish(void)  { pthread_mutex_lock(&mfl_dl_mu); mfl_dl_live--; pthread_mutex_unlock(&mfl_dl_mu); }
+static void mfl_dl_finish(void) { /* the last thing a goroutine trampoline does */
+    pthread_mutex_lock(&mfl_dl_mu); mfl_dl_live--; pthread_mutex_unlock(&mfl_dl_mu);
+    free(mfl_gid_path); mfl_gid_path = NULL; /* every other holder keeps its own copy (#724) */
+}
 
 /* wait table: which goroutine (its stable gid path) is parked receiving on which channel
    id. Populated as goroutines block, so a declared deadlock can print the exact wait-cycle
@@ -1153,7 +1393,13 @@ static void mfl_dl_block(int64_t chan) {
     pthread_mutex_lock(&mfl_dl_mu);
     mfl_dl_blocked++;
     mfl_dl_wait_add(mfl_gid_path, chan);
+#ifdef MFL_LIBRARY
+    /* no watchdog: it assumes every thread that can send is main or a goroutine,
+       but host threads send too and are not counted */
+    int start = 0; (void)mfl_dl_watchdog;
+#else
     int start = !mfl_dl_wd; mfl_dl_wd = 1;
+#endif
     pthread_mutex_unlock(&mfl_dl_mu);
     if (start) { pthread_t t; pthread_create(&t, NULL, mfl_dl_watchdog, NULL); pthread_detach(t); }
 }
@@ -1178,13 +1424,28 @@ static void mfl_dl_deadlock(void) {
         }
     }
     fflush(stderr);
+    /* _exit skips the stdio flush, which loses piped output and the --record
+       trace. Flush just those two and keep _exit: other threads are still alive
+       here, so running exit handlers under them is best avoided. */
+    fflush(stdout);
+    if (mfl_rr_out) fflush(mfl_rr_out);
     _exit(2);
+}
+
+/* Which goroutine this is, for as long as a queued message may need to know. A
+   number, not the gid path: a message can outlive its sender, so holding the
+   path pointer meant no finished goroutine's path could ever be freed (#724). */
+static uint64_t mfl_serial_ctr = 0;
+static _Thread_local uint64_t mfl_serial = 0; /* 0 = not assigned yet */
+static uint64_t mfl_thread_serial(void) {
+    if (!mfl_serial) mfl_serial = __atomic_add_fetch(&mfl_serial_ctr, 1, __ATOMIC_RELAXED);
+    return mfl_serial;
 }
 
 static void mfl_chan_send(mfl_chan* c, const void* v) {
     mfl_rr_enter();
     mfl_cnode* n = malloc(sizeof(mfl_cnode));
-    n->gid = mfl_gid_path;   /* sender id — receivers never take their own nodes (#673) */
+    n->sender = mfl_thread_serial(); /* receivers never take their own nodes (#673) */
     if (c->ser) {
         char* j = c->ser(v);                 /* arena JSON of the whole value */
         size_t L = strlen(j);
@@ -1209,8 +1470,7 @@ static void mfl_chan_send(mfl_chan* c, const void* v) {
    followed by a receive in one goroutine satisfied itself and spun at 100% CPU —
    the keeper-lock idiom turned into a busy loop. */
 static int mfl_chan_head_mine(mfl_chan* c) {
-    const char* me = mfl_gid_path ? mfl_gid_path : "0";
-    return c->head && c->head->gid && strcmp(c->head->gid, me) == 0;
+    return c->head && c->head->sender == mfl_thread_serial();
 }
 /* deliver node n's payload into out (receiver arena), then free the node. */
 static void mfl_chan_deliver(mfl_chan* c, mfl_cnode* n, void* out) {
@@ -1227,26 +1487,40 @@ static void mfl_chan_deliver(mfl_chan* c, mfl_cnode* n, void* out) {
    channel and the comma-ok receive. */
 static int mfl_chan_recv2(mfl_chan* c, void* out) {
     mfl_rr_enter();
+#ifdef MFL_LIBRARY
+    mfl_waiting _w; mfl_scope_wait_begin(&_w, c);
+#define MFL_WAIT_END() mfl_scope_wait_end(&_w)
+#define MFL_BROKEN() mfl_scope_broken()
+#else
+#define MFL_WAIT_END() ((void)0)
+#define MFL_BROKEN() 0
+#endif
     pthread_mutex_lock(&c->mu);
     if (!c->closed && (!c->head || mfl_chan_head_mine(c))) {
         /* empty, or the head node is this goroutine's own send — either way
            there is nothing THIS goroutine may receive; park. A dequeue by
            another receiver broadcasts below so we re-check the new head. */
         mfl_dl_block(c->id); /* about to park on an empty open channel */
-        while (!c->closed && (!c->head || mfl_chan_head_mine(c)))
+        while (!c->closed && (!c->head || mfl_chan_head_mine(c)) && !MFL_BROKEN())
             pthread_cond_wait(&c->cnd, &c->mu);
         mfl_dl_unblock();
+#ifdef MFL_LIBRARY
+        if (!c->closed && (!c->head || mfl_chan_head_mine(c))) { /* only a failed scope gets here */
+            pthread_mutex_unlock(&c->mu); MFL_WAIT_END(); mfl_scope_abort();
+        }
+#endif
     }
     mfl_cnode* n = c->head;
     /* draining a closed+empty channel (returns "not ok") is still an observable,
        ordered op — it must record/gate a turn like a real receive, or record and
        replay disagree on the op count and replay hangs. */
-    if (!n) { mfl_rr_mark(); pthread_mutex_unlock(&c->mu); mfl_rr_exit(); return 0; }
+    if (!n) { mfl_rr_mark(); pthread_mutex_unlock(&c->mu); MFL_WAIT_END(); mfl_rr_exit(); return 0; }
     c->head = n->next;
     if (!c->head) c->tail = NULL;
     pthread_cond_broadcast(&c->cnd);   /* head changed — wake receivers skipping own nodes */
     mfl_rr_mark();
     pthread_mutex_unlock(&c->mu);
+    MFL_WAIT_END();
     mfl_chan_deliver(c, n, out);
     mfl_rr_exit();
     return 1;
@@ -3905,6 +4179,15 @@ static mfl_bytes mfl_bytes_concat(mfl_bytes a, mfl_bytes b) {
     memcpy(r.data + a.len, b.data, (size_t)b.len);
     return r;
 }
+/* XOR data with key repeated end to end (an empty key copies data): one pass,
+   one allocation. WebSocket (un)masking is this with the 4-byte frame key. */
+static mfl_bytes mfl_bytes_xor(mfl_bytes b, mfl_bytes k) {
+    mfl_bytes r; r.len = b.len; r.data = (uint8_t*)mfl_alloc(r.len ? r.len : 1);
+    if (k.len <= 0) { if (b.len) memcpy(r.data, b.data, (size_t)b.len); return r; }
+    int64_t j = 0;
+    for (int64_t i = 0; i < b.len; i++) { r.data[i] = b.data[i] ^ k.data[j]; if (++j == k.len) j = 0; }
+    return r;
+}
 /* binary-safe base64: encode raw bytes (incl. NUL), decode to raw bytes. The
    string forms (mfl_base64_encode/decode) stop at a NUL; these carry an explicit
    length, for binary protocols / crypto (e.g. SCRAM salts and proofs). */
@@ -4025,7 +4308,13 @@ static char* mfl_hmac_sha256(const char* key, const char* msg) {
 static char* mfl_json_str(const char* s) { /* quote + escape a string */
     if (!s) s = "";
     size_t n = strlen(s), j = 0;
-    char* b = mfl_alloc(n*2 + 3);
+    size_t cap = n + 3; /* exact: a control byte grows to 2 or 6 bytes */
+    for (size_t i = 0; i < n; i++) {
+        unsigned char u = (unsigned char)s[i];
+        if (u=='"' || u=='\\' || u=='\n' || u=='\t' || u=='\r' || u=='\b' || u=='\f') cap += 1;
+        else if (u < 0x20) cap += 5;
+    }
+    char* b = mfl_alloc(cap);
     b[j++] = '"';
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
@@ -4033,6 +4322,12 @@ static char* mfl_json_str(const char* s) { /* quote + escape a string */
         else if (c=='\n') { b[j++]='\\'; b[j++]='n'; }
         else if (c=='\t') { b[j++]='\\'; b[j++]='t'; }
         else if (c=='\r') { b[j++]='\\'; b[j++]='r'; }
+        else if (c=='\b') { b[j++]='\\'; b[j++]='b'; }
+        else if (c=='\f') { b[j++]='\\'; b[j++]='f'; }
+        else if ((unsigned char)c < 0x20) { /* RFC 8259 section 7: no raw control bytes */
+            b[j++]='\\'; b[j++]='u'; b[j++]='0'; b[j++]='0';
+            b[j++]="0123456789abcdef"[(c >> 4) & 15]; b[j++]="0123456789abcdef"[c & 15];
+        }
         else b[j++]=c;
     }
     b[j++]='"'; b[j]=0;
@@ -4084,7 +4379,15 @@ static char* mfl_js_str(const char** p) {
     if (mfl_js_null(p)) return mfl_dup("");
     if (**p != '"') return mfl_dup("");
     (*p)++;
-    char* out = mfl_alloc(strlen(*p) + 1); size_t j = 0;
+    /* Bound the allocation by the raw token span, not strlen(*p): the old code
+       sized the buffer to the ENTIRE remaining document, so every string in an
+       N-byte document cost ~N bytes — O(doc^2) arena growth and a quadratic
+       strlen scan on big inputs (882 KB lockfile: >1 GB arena). A decoded
+       string is never longer than its raw token (every escape shrinks), so the
+       span to the unescaped closing quote is a tight upper bound. */
+    size_t max = 0;
+    while ((*p)[max] && (*p)[max] != '"') { if ((*p)[max] == '\\' && (*p)[max+1]) max++; max++; }
+    char* out = mfl_alloc(max + 1); size_t j = 0;
     while (**p && **p != '"') {
         char c = **p;
         if (c == '\\') {
@@ -4107,6 +4410,8 @@ static char* mfl_js_str(const char** p) {
             else if (e=='n') { out[j++]='\n'; (*p)++; }
             else if (e=='t') { out[j++]='\t'; (*p)++; }
             else if (e=='r') { out[j++]='\r'; (*p)++; }
+            else if (e=='b') { out[j++]='\b'; (*p)++; }
+            else if (e=='f') { out[j++]='\f'; (*p)++; }
             else { out[j++] = e; (*p)++; }
         } else { out[j++] = c; (*p)++; }
     }
@@ -4570,15 +4875,49 @@ static int64_t mfl_system(const char* cmd) {
    text is NUL-terminated — a command producing binary output should redirect it to
    a file itself (e.g. mongodump --archive piped to gzip > out.gz). */
 typedef struct { int64_t code; char* out; char* err; } mfl_exec_result;
+/* a mkstemp template under $TMPDIR, else /tmp (#725): Android has no /tmp.
+   Windows keeps /tmp, as before. malloc'd; NULL if out of memory. */
+static char* mfl_exec_template(void) {
+    const char* dir = NULL;
+#ifndef _WIN32
+    dir = getenv("TMPDIR");
+#endif
+    if (!dir || !*dir) dir = "/tmp";
+    size_t n = strlen(dir) + sizeof "/mfl-exec-XXXXXX";
+    char* t = (char*)malloc(n);
+    if (t) snprintf(t, n, "%s/mfl-exec-XXXXXX", dir);
+    return t;
+}
+/* a path as one shell word: $TMPDIR is data, never shell code. malloc'd. */
+static char* mfl_exec_word(const char* s) {
+#ifdef _WIN32
+    return strdup(s); /* cmd.exe does not treat ' as a quote; the path is fixed there */
+#else
+    char* r = (char*)malloc(strlen(s) * 4 + 3);
+    if (!r) return NULL;
+    size_t j = 0;
+    r[j++] = '\'';
+    for (; *s; s++) {
+        if (*s == '\'') { memcpy(r + j, "'\\''", 4); j += 4; } /* close, literal quote, reopen */
+        else r[j++] = *s;
+    }
+    r[j++] = '\''; r[j] = 0;
+    return r;
+#endif
+}
 static mfl_exec_result mfl_exec(const char* cmd) {
     mfl_exec_result R; R.code = -1; R.out = mfl_dup(""); R.err = mfl_dup("");
-    char op[] = "/tmp/mfl-exec-XXXXXX", ep[] = "/tmp/mfl-exec-XXXXXX";
-    int fo = mkstemp(op); if (fo < 0) return R; close(fo);
-    int fe = mkstemp(ep); if (fe < 0) { unlink(op); return R; } close(fe);
-    size_t n = strlen(cmd) + strlen(op) + strlen(ep) + 16;
-    char* full = (char*)malloc(n);
+    char* op = mfl_exec_template();
+    char* ep = mfl_exec_template();
+    if (!op || !ep) { free(op); free(ep); return R; }
+    int fo = mkstemp(op); if (fo < 0) { free(op); free(ep); return R; } close(fo);
+    int fe = mkstemp(ep); if (fe < 0) { unlink(op); free(op); free(ep); return R; } close(fe);
+    char* qo = mfl_exec_word(op);
+    char* qe = mfl_exec_word(ep);
+    size_t n = strlen(cmd) + (qo ? strlen(qo) : 0) + (qe ? strlen(qe) : 0) + 16;
+    char* full = qo && qe ? (char*)malloc(n) : NULL;
     if (full) {
-        snprintf(full, n, "( %s ) >%s 2>%s", cmd, op, ep);
+        snprintf(full, n, "( %s ) >%s 2>%s", cmd, qo, qe);
         int r = system(full);
 #ifdef _WIN32
         R.code = (r == -1) ? -1 : (int64_t)r;
@@ -4590,6 +4929,7 @@ static mfl_exec_result mfl_exec(const char* cmd) {
         free(full);
     }
     unlink(op); unlink(ep);
+    free(qo); free(qe); free(op); free(ep);
     return R;
 }
 #endif
@@ -4717,6 +5057,94 @@ static mfl_json_result mfl_json_get(const char* json, const char* path) {
     if (!end) { R.err = mfl_dup_arena("parse", 5); return R; }
     R.value = mfl_dup_arena(cur, (size_t)(end - cur));
     return R;
+}
+/* ---- json_valid: strict RFC 8259 check of the WHOLE input ----
+   json_get only scans as far as its path, and parse never fails, so neither can
+   tell a server that a body is malformed. Nesting is capped because the check
+   (like parse) recurses on input that may be hostile. */
+#define MFL_JSON_MAX_DEPTH 512
+static int mfl_jv_utf8(const unsigned char* s) { /* length of one valid sequence, else 0 */
+    unsigned char c = s[0], lo = 0x80, hi = 0xBF;
+    int n, i;
+    if (c >= 0xC2 && c <= 0xDF) n = 2;
+    else if (c >= 0xE0 && c <= 0xEF) { n = 3; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+    else if (c >= 0xF0 && c <= 0xF4) { n = 4; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+    else return 0;
+    if (s[1] < lo || s[1] > hi) return 0;
+    for (i = 2; i < n; i++) if (s[i] < 0x80 || s[i] > 0xBF) return 0;
+    return n;
+}
+static int mfl_jv_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static const char* mfl_jv_str(const char* p) {
+    if (*p != '"') return NULL;
+    p++;
+    while (*p != '"') {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20) return NULL; /* includes the terminating NUL */
+        if (c == '\\') {
+            char e = p[1];
+            if (e == 'u') {
+                int i;
+                for (i = 2; i < 6; i++) if (!mfl_jv_hex(p[i])) return NULL;
+                p += 6;
+            } else if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') p += 2;
+            else return NULL;
+        } else if (c < 0x80) p++;
+        else {
+            int n = mfl_jv_utf8((const unsigned char*)p);
+            if (!n) return NULL;
+            p += n;
+        }
+    }
+    return p + 1;
+}
+static const char* mfl_jv_digits(const char* p) {
+    if (*p < '0' || *p > '9') return NULL;
+    while (*p >= '0' && *p <= '9') p++;
+    return p;
+}
+static const char* mfl_jv_num(const char* p) {
+    if (*p == '-') p++;
+    if (*p == '0') p++;
+    else if (!(p = mfl_jv_digits(p))) return NULL;
+    if (*p == '.' && !(p = mfl_jv_digits(p + 1))) return NULL;
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        p = mfl_jv_digits(p);
+    }
+    return p;
+}
+static const char* mfl_jv_val(const char* p, int depth) {
+    p = mfl_jq_ws(p);
+    if (*p == '"') return mfl_jv_str(p);
+    if (*p == '{' || *p == '[') {
+        int obj = *p == '{';
+        char close = obj ? '}' : ']';
+        if (depth >= MFL_JSON_MAX_DEPTH) return NULL;
+        p = mfl_jq_ws(p + 1);
+        if (*p == close) return p + 1;
+        for (;;) {
+            if (obj) {
+                p = mfl_jv_str(mfl_jq_ws(p)); if (!p) return NULL;
+                p = mfl_jq_ws(p);
+                if (*p != ':') return NULL;
+                p++;
+            }
+            p = mfl_jv_val(p, depth + 1); if (!p) return NULL;
+            p = mfl_jq_ws(p);
+            if (*p == ',') { p++; continue; }
+            return *p == close ? p + 1 : NULL;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0 || strncmp(p, "null", 4) == 0) return p + 4;
+    if (strncmp(p, "false", 5) == 0) return p + 5;
+    return mfl_jv_num(p);
+}
+static int mfl_json_valid(const char* s) {
+    if (!s) return 0;
+    const char* end = mfl_jv_val(s, 0);
+    return end && *mfl_jq_ws(end) == 0;
 }
 `
 
@@ -4903,6 +5331,37 @@ static mfl_bytes mfl_read_bytes(int64_t fd) {
     if (n < 0) n = 0;
     b.len = (int64_t)n;
     if (mfl_rr_mode == 1) mfl_rr_io_log_bytes((char*)b.data, (size_t)n);
+    return b;
+}
+/* read_bytes_exact: exactly n bytes, or empty bytes if the stream ends, errors or
+   times out first. The buffer grows with what actually arrives, so a large n that
+   a peer merely declared costs nothing. */
+static mfl_bytes mfl_read_bytes_exact(int64_t fd, int64_t n) {
+    if (mfl_rr_mode == 2) {
+        size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L);
+        mfl_bytes b; b.data = (uint8_t*)mfl_alloc(L ? L : 1); b.len = (int64_t)L;
+        if (L) memcpy(b.data, s, L); free(s); return b;
+    }
+    size_t want = n > 0 ? (size_t)n : 0, got = 0, cap = want < 65536 ? want : 65536;
+    uint8_t* tmp = (uint8_t*)malloc(cap ? cap : 1);
+    mfl_dl_io_park(1);
+    while (tmp && got < want) {
+        if (got == cap) {
+            cap = cap > want / 2 ? want : cap * 2;
+            uint8_t* nt = (uint8_t*)realloc(tmp, cap);
+            if (!nt) { free(tmp); tmp = NULL; break; }
+            tmp = nt;
+        }
+        ssize_t r = MFL_SOCK_READ(fd, tmp + got, cap - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    mfl_dl_io_park(0);
+    mfl_bytes b; b.len = (tmp && got == want) ? (int64_t)got : 0;
+    b.data = (uint8_t*)mfl_alloc(b.len ? (size_t)b.len : 1);
+    if (b.len) { memcpy(b.data, tmp, (size_t)b.len); mfl_dl_note(); }
+    free(tmp);
+    if (mfl_rr_mode == 1) mfl_rr_io_log_bytes((char*)b.data, (size_t)b.len);
     return b;
 }
 /* a write is an output side-effect: replay records/returns the byte count but performs
@@ -5394,46 +5853,6 @@ static int64_t mfl_tls_close_h(int64_t h) { if (mfl_rr_mode == 2) return 0; mfl_
 // when a program calls https_get/https_post. Handles cert verification,
 // Content-Length, chunked transfer-encoding, and redirects; returns the body.
 const tlsRuntime = `
-/* read the whole TLS stream into a malloc'd buffer (caller frees); NUL-terminated */
-static char* mfl_tls_readall(SSL* ssl, size_t* outlen) {
-    size_t cap = 16384, len = 0;
-    char* buf = (char*)malloc(cap);
-    for (;;) {
-        if (len + 8192 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-        int n = SSL_read(ssl, buf + len, 8192);
-        if (n <= 0) break;
-        len += (size_t)n;
-    }
-    buf[len] = 0;
-    *outlen = len;
-    return buf;
-}
-
-/* decode HTTP/1.1 chunked transfer-encoding (caller frees) */
-static char* mfl_chunk_decode(const char* body, size_t blen, size_t* outlen) {
-    char* out = (char*)malloc(blen + 1);
-    size_t o = 0;
-    const char* p = body;
-    const char* end = body + blen;
-    while (p < end) {
-        char* nl;
-        long sz = strtol(p, &nl, 16);
-        if (nl == p) break;
-        while (nl < end && *nl != '\n') nl++;
-        if (nl < end) nl++;
-        p = nl;
-        if (sz <= 0) break;
-        if (p + sz > end) sz = end - p;
-        memcpy(out + o, p, (size_t)sz);
-        o += (size_t)sz;
-        p += sz;
-        while (p < end && (*p == '\r' || *p == '\n')) p++;
-    }
-    out[o] = 0;
-    *outlen = o;
-    return out;
-}
-
 /* (status, body, err) — err is "" on an HTTP response (status is the code), or a
    transport-failure reason ("dns"/"connect"/"tls"/"scheme") with status 0. */
 typedef struct { int64_t status; char* body; char* err; } mfl_http_result;
@@ -5455,171 +5874,461 @@ static mfl_http_result mfl_rr_pop_http(void) {
     return R;
 }
 
-static mfl_http_result mfl_http_do(const char* method, const char* url, const char* reqbody, const char* ctype, const char* extra, int redirects);
+/* HTTP client limits, read per call. MFL_HTTP_TIMEOUT_MS caps each blocking socket
+   step (connect, TLS handshake, each send/recv) -- an idle timeout, not a total
+   deadline: default 300000, 0 disables. MFL_HTTP_MAX_REDIRECTS: default 5, 0
+   disables redirect following. An unset or malformed value keeps the default. */
+static long long mfl_http_env(const char* name, long long def) {
+    const char* e = getenv(name);
+    if (!e || !*e) return def;
+    char* end;
+    long long v = strtoll(e, &end, 10);
+    return (*end || v < 0 || v > 2000000000LL) ? def : v;
+}
+#ifdef _WIN32
+#define MFL_HTTP_TIMED_OUT() (WSAGetLastError() == WSAETIMEDOUT || WSAGetLastError() == WSAEWOULDBLOCK)
+#define MFL_HTTP_INTR() (0)
+#else
+#define MFL_HTTP_TIMED_OUT() (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS || errno == ETIMEDOUT)
+#define MFL_HTTP_INTR() (errno == EINTR)
+#endif
+static void mfl_http_set_timeout(int fd, long long ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+#else
+    struct timeval tv; tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
 
-/* plain (non-TLS) transport for http:// URLs, mirroring the TLS path's staged
-   error vocabulary ("dns"/"connect"). */
-static int mfl_tcp_dial_e(const char* host, int port, const char** stage) {
+/* TCP transport, mirroring the TLS path's staged error vocabulary
+   ("dns"/"connect"/"timeout"). The timeout is set before connect(), which Linux
+   honours through SO_SNDTIMEO; name resolution is not covered. */
+static int mfl_tcp_dial_e(const char* host, int port, const char** stage, long long ms) {
     mfl_net_init();   /* winsock startup on Windows; no-op on POSIX (#517 Phase TLS) */
     struct addrinfo hints, *res, *rp;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     char ps[16]; snprintf(ps, sizeof(ps), "%d", port);
     if (getaddrinfo(host, ps, &hints, &res) != 0) { if (stage) *stage = "dns"; return -1; }
-    int fd = -1;
+    int fd = -1, timedout = 0;
     for (rp = res; rp; rp = rp->ai_next) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
+        mfl_http_set_timeout(fd, ms);
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
+        timedout = ms > 0 && MFL_HTTP_TIMED_OUT();
         MFL_CLOSESOCK(fd); fd = -1;
     }
     freeaddrinfo(res);
-    if (fd < 0 && stage) *stage = "connect";
+    if (fd < 0 && stage) *stage = timedout ? "timeout" : "connect";
     return fd;
 }
 static void mfl_sock_writeall(int fd, const char* buf, size_t n) {
     size_t off = 0;
-    while (off < n) { ssize_t w = send(fd, buf + off, n - off, 0); if (w <= 0) break; off += (size_t)w; }
+    while (off < n) {
+        ssize_t w = send(fd, buf + off, n - off, 0);
+        if (w < 0 && MFL_HTTP_INTR()) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
 }
-static char* mfl_sock_readall(int fd, size_t* outlen) {
+/* how a response stream ended */
+#define MFL_HTTP_EOF 0
+#define MFL_HTTP_IDLE 1
+#define MFL_HTTP_BROKEN 2
+/* read a whole stream (TLS when ssl != NULL) into a malloc'd, NUL-terminated
+   buffer (caller frees); *end says whether it closed, timed out or broke. */
+static char* mfl_http_readall(SSL* ssl, int fd, size_t* outlen, int* end) {
     size_t cap = 16384, len = 0;
     char* buf = (char*)malloc(cap);
+    *end = MFL_HTTP_EOF;
     for (;;) {
-        if (len + 8192 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-        ssize_t n = recv(fd, buf + len, 8192, 0);
-        if (n <= 0) break;
-        len += (size_t)n;
+        if (len + 8193 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+        int n;
+        errno = 0;
+        if (ssl) { ERR_clear_error(); n = SSL_read(ssl, buf + len, 8192); }
+        else n = (int)recv(fd, buf + len, 8192, 0);
+        if (n > 0) { len += (size_t)n; continue; }
+        if (ssl) {
+            int e = SSL_get_error(ssl, n);
+            if (e == SSL_ERROR_ZERO_RETURN) break;
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) { *end = MFL_HTTP_IDLE; break; }
+            if (e == SSL_ERROR_SYSCALL) {
+                if (n == 0 || errno == 0) break; /* closed without close_notify */
+                *end = MFL_HTTP_TIMED_OUT() ? MFL_HTTP_IDLE : MFL_HTTP_BROKEN;
+                break;
+            }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+            if (ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) break;
+#endif
+            *end = MFL_HTTP_BROKEN;
+            break;
+        }
+        if (n == 0) break;
+        if (MFL_HTTP_INTR()) continue;
+        *end = MFL_HTTP_TIMED_OUT() ? MFL_HTTP_IDLE : MFL_HTTP_BROKEN;
+        break;
     }
     buf[len] = 0;
     *outlen = len;
     return buf;
 }
 
-static mfl_http_result mfl_http_do(const char* method, const char* url, const char* reqbody, const char* ctype, const char* extra, int redirects) {
+/* a parsed request URL. target is malloc'd (path + query, always starting '/'). */
+typedef struct { int tls; int port; int v6; char host[256]; char* target; } mfl_http_url;
+
+/* Returns NULL on success, else the err string. Control characters are refused
+   anywhere in the URL: it is written into the request line and the Host header,
+   so a CR or LF would forge headers. A space in the path or query is sent as %20.
+   Nothing is silently truncated. */
+static const char* mfl_http_parse_url(const char* url, mfl_http_url* u) {
+    memset(u, 0, sizeof(*u));
+    for (const unsigned char* c = (const unsigned char*)url; *c; c++) if (*c < 0x20 || *c == 0x7f) return "url";
+    const char* p = url;
+    u->tls = 1;
+    if (strncasecmp(p, "https://", 8) == 0) p += 8;
+    else if (strncasecmp(p, "http://", 7) == 0) { p += 7; u->tls = 0; }
+    else {
+        const char* s = strstr(p, "://");
+        if (s && (size_t)(s - p) < strcspn(p, "/?#")) return "scheme";
+        /* else: no scheme -- assume https */
+    }
+    size_t alen = strcspn(p, "/?#");
+    const char* aend = p + alen;
+    if (memchr(p, '@', alen) || memchr(p, ' ', alen)) return "url";
+    const char* hs = p; const char* he; const char* ps = NULL;
+    if (alen && *p == '[') {   /* bracketed IPv6 literal */
+        const char* rb = (const char*)memchr(p, ']', alen);
+        if (!rb) return "url";
+        hs = p + 1; he = rb; u->v6 = 1;
+        if (rb + 1 < aend) { if (rb[1] != ':') return "url"; ps = rb + 2; }
+    } else {
+        const char* colon = (const char*)memchr(p, ':', alen);
+        he = colon ? colon : aend;
+        if (colon) ps = colon + 1;
+    }
+    if (he == hs || (size_t)(he - hs) >= sizeof(u->host)) return "url";
+    memcpy(u->host, hs, (size_t)(he - hs));
+    u->port = u->tls ? 443 : 80;
+    if (ps && ps < aend) {
+        long v = 0;
+        for (const char* d = ps; d < aend; d++) {
+            if (*d < '0' || *d > '9') return "url";
+            v = v * 10 + (*d - '0');
+            if (v > 65535) return "url";
+        }
+        if (v == 0) return "url";
+        u->port = (int)v;
+    }
+    size_t tlen = strcspn(aend, "#");
+    u->target = (char*)malloc(tlen * 3 + 2);
+    size_t o = 0;
+    if (tlen == 0 || *aend != '/') u->target[o++] = '/';
+    for (size_t i = 0; i < tlen; i++) {
+        if (aend[i] == ' ') { memcpy(u->target + o, "%20", 3); o += 3; }
+        else u->target[o++] = aend[i];
+    }
+    u->target[o] = 0;
+    return NULL;
+}
+
+/* the method is the first word of the request line: an RFC 9110 token only */
+static int mfl_http_method_ok(const char* m) {
+    if (!m || !*m) return 0;
+    for (; *m; m++) {
+        if (!(isalnum((unsigned char)*m) || strchr("!#$%&'*+-.^_\x60|~", *m))) return 0;
+    }
+    return 1;
+}
+
+/* value of the first header line named name (hdrs is the NUL-terminated header
+   block, status line included); NULL if absent. Matches whole names only. */
+static const char* mfl_http_header(const char* hdrs, const char* name) {
+    size_t n = strlen(name);
+    const char* l = strchr(hdrs, '\n');
+    while (l) {
+        l++;
+        if (strncasecmp(l, name, n) == 0 && l[n] == ':') {
+            l += n + 1;
+            while (*l == ' ' || *l == '\t') l++;
+            return l;
+        }
+        l = strchr(l, '\n');
+    }
+    return NULL;
+}
+
+/* On a redirect to another origin only these caller headers are forwarded. It is
+   an allowlist because a credential can travel under any header name. */
+static char* mfl_http_safe_headers(const char* extra) {
+    static const char* keep[] = { "accept", "accept-charset", "accept-encoding", "accept-language",
+        "cache-control", "content-encoding", "content-language", "content-type", "if-match",
+        "if-modified-since", "if-none-match", "if-range", "if-unmodified-since", "pragma",
+        "range", "user-agent", NULL };
+    char* out = (char*)malloc(strlen(extra) + 1);
+    size_t o = 0;
+    const char* l = extra;
+    while (*l) {
+        const char* nl = strchr(l, '\n');
+        size_t ll = nl ? (size_t)(nl - l) + 1 : strlen(l);
+        size_t nn = strcspn(l, ":\r\n");
+        if (l[nn] == ':') {
+            for (int i = 0; keep[i]; i++) {
+                if (strlen(keep[i]) == nn && strncasecmp(l, keep[i], nn) == 0) { memcpy(out + o, l, ll); o += ll; break; }
+            }
+        }
+        l += ll;
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* resolve a Location header against the URL that produced it (malloc'd); NULL
+   when it names a scheme other than http/https, which is not followed. */
+static char* mfl_http_resolve(const mfl_http_url* base, const char* loc, size_t ll) {
+    size_t cap = ll + strlen(base->target) + sizeof(base->host) + 64;
+    char* out = (char*)malloc(cap);
+    const char* scheme = base->tls ? "https" : "http";
+    size_t seg = 0;
+    while (seg < ll && loc[seg] != '/' && loc[seg] != '?' && loc[seg] != '#' && loc[seg] != ':') seg++;
+    if (seg < ll && loc[seg] == ':') {   /* absolute */
+        if (!((seg == 4 && strncasecmp(loc, "http", 4) == 0) || (seg == 5 && strncasecmp(loc, "https", 5) == 0)) ||
+            ll < seg + 3 || strncmp(loc + seg, "://", 3) != 0) { free(out); return NULL; }
+        memcpy(out, loc, ll); out[ll] = 0;
+        return out;
+    }
+    if (ll >= 2 && loc[0] == '/' && loc[1] == '/') {   /* network-path reference */
+        snprintf(out, cap, "%s:%.*s", scheme, (int)ll, loc);
+        return out;
+    }
+    int o = snprintf(out, cap, "%s://%s%s%s:%d", scheme, base->v6 ? "[" : "", base->host, base->v6 ? "]" : "", base->port);
+    size_t blen = strcspn(base->target, "?");   /* base path without its query */
+    if (ll > 0 && loc[0] == '/') {
+        snprintf(out + o, cap - o, "%.*s", (int)ll, loc);
+    } else if (ll == 0 || loc[0] == '#') {
+        snprintf(out + o, cap - o, "%s", base->target);
+    } else if (loc[0] == '?') {
+        snprintf(out + o, cap - o, "%.*s%.*s", (int)blen, base->target, (int)ll, loc);
+    } else {
+        while (blen > 0 && base->target[blen - 1] != '/') blen--;
+        /* leading ./ and ../ walk the base directory */
+        for (;;) {
+            if (ll >= 2 && strncmp(loc, "./", 2) == 0) { loc += 2; ll -= 2; }
+            else if (ll >= 3 && strncmp(loc, "../", 3) == 0) {
+                loc += 3; ll -= 3;
+                if (blen > 1) { blen--; while (blen > 0 && base->target[blen - 1] != '/') blen--; }
+            } else break;
+        }
+        snprintf(out + o, cap - o, "%.*s%.*s", (int)blen, base->target, (int)ll, loc);
+    }
+    return out;
+}
+
+/* decode a chunked body in place of a copy (caller frees). *complete is set only
+   when every chunk arrived whole and the zero-size last chunk was seen. */
+static char* mfl_http_dechunk(const char* body, size_t blen, size_t* outlen, int* complete) {
+    char* out = (char*)malloc(blen + 1);
+    size_t o = 0;
+    const char* p = body;
+    const char* end = body + blen;
+    *complete = 0;
+    while (p < end && isxdigit((unsigned char)*p)) {
+        unsigned long long sz = 0;
+        while (p < end && isxdigit((unsigned char)*p) && sz <= blen) {
+            int c = tolower((unsigned char)*p++);
+            sz = sz * 16 + (unsigned)(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+        if (!nl) break;
+        p = nl + 1;
+        if (sz == 0) { *complete = 1; break; }
+        if (sz > (unsigned long long)(end - p)) break;
+        memcpy(out + o, p, (size_t)sz);
+        o += (size_t)sz;
+        p += sz;
+        if (p < end && *p == '\r') p++;
+        if (p >= end || *p != '\n') break;
+        p++;
+    }
+    out[o] = 0;
+    *outlen = o;
+    return out;
+}
+
+/* a failed call: status 0, empty body, err naming why */
+static mfl_http_result mfl_http_fail(const char* why) {
     mfl_http_result R;
     R.status = 0;
     R.body = mfl_dup_arena("", 0);
-    R.err = mfl_dup_arena("", 0);
+    R.err = mfl_dup_arena(why, strlen(why));
+    return R;
+}
 
-    char host[256] = {0}, path[2048] = {0};
-    int is_https = 1;
-    const char* p = url;
-    if (strncmp(p, "https://", 8) == 0) p += 8;
-    else if (strncmp(p, "http://", 7) == 0) { p += 7; is_https = 0; }
-    /* else: no scheme — assume https */
-    int port = is_https ? 443 : 80;
-    int i = 0;
-    while (*p && *p != '/' && *p != ':' && i < 255) host[i++] = *p++;
-    host[i] = 0;
-    if (*p == ':') { p++; port = atoi(p); while (*p && *p != '/') p++; }
-    if (*p == '/') strncpy(path, p, sizeof(path) - 1);
-    else { path[0] = '/'; path[1] = 0; }
+static mfl_http_result mfl_http_do(const char* method, const char* url, const char* reqbody, const char* ctype, const char* extra, int redirects) {
+    if (!mfl_http_method_ok(method)) return mfl_http_fail("method");
+    mfl_http_url u;
+    const char* uerr = mfl_http_parse_url(url, &u);
+    if (uerr) return mfl_http_fail(uerr);
+    long long tmo = mfl_http_env("MFL_HTTP_TIMEOUT_MS", 300000);
+
+    char hosthdr[300];
+    if (u.port == (u.tls ? 443 : 80)) snprintf(hosthdr, sizeof(hosthdr), "%s%s%s", u.v6 ? "[" : "", u.host, u.v6 ? "]" : "");
+    else snprintf(hosthdr, sizeof(hosthdr), "%s%s%s:%d", u.v6 ? "[" : "", u.host, u.v6 ? "]" : "", u.port);
 
     size_t blen = reqbody ? strlen(reqbody) : 0;
     const char* ex = extra ? extra : "";   /* caller-supplied header lines (each ending \r\n) */
-    size_t reqcap = blen + strlen(path) + strlen(host) + 256 + (ctype ? strlen(ctype) : 0) + strlen(ex);
+    size_t reqcap = blen + strlen(method) + strlen(u.target) + strlen(hosthdr) + 256 + (ctype ? strlen(ctype) : 0) + strlen(ex);
     char* req = (char*)malloc(reqcap);
     int rl;
     if (blen > 0) {
         if (ctype) {
             rl = snprintf(req, reqcap,
                 "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: machin/0.8\r\nAccept: */*\r\n%sContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                method, path, host, ex, ctype, blen);
+                method, u.target, hosthdr, ex, ctype, blen);
         } else {
             /* http_request: caller owns Content-Type (via extra) */
             rl = snprintf(req, reqcap,
                 "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: machin/0.8\r\nAccept: */*\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                method, path, host, ex, blen);
+                method, u.target, hosthdr, ex, blen);
         }
         memcpy(req + rl, reqbody, blen);
         rl += (int)blen;
     } else {
         rl = snprintf(req, reqcap,
             "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: machin/0.8\r\nAccept: */*\r\n%sConnection: close\r\n\r\n",
-            method, path, host, ex);
+            method, u.target, hosthdr, ex);
     }
     size_t rlen;
     char* raw;
+    int ended;
     const char* stage = "connect";
-    if (is_https) {
-        SSL* ssl = mfl_tls_dial_e(host, port, &stage);
-        if (!ssl) { R.err = mfl_dup_arena(stage, strlen(stage)); free(req); return R; }
+    int fd = mfl_tcp_dial_e(u.host, u.port, &stage, tmo);
+    if (fd < 0) { free(req); free(u.target); return mfl_http_fail(stage); }
+    SSL* ssl = NULL;
+    if (u.tls) {
+        errno = 0;
+        ssl = mfl_tls_handshake_client(fd, u.host, &stage);
+        if (!ssl) {
+            if (tmo > 0 && MFL_HTTP_TIMED_OUT()) stage = "timeout";
+            MFL_CLOSESOCK(fd); free(req); free(u.target); return mfl_http_fail(stage);
+        }
         SSL_write(ssl, req, rl);
-        raw = mfl_tls_readall(ssl, &rlen);
+        raw = mfl_http_readall(ssl, fd, &rlen, &ended);
         mfl_tls_hangup(ssl);
     } else {
-        int fd = mfl_tcp_dial_e(host, port, &stage);
-        if (fd < 0) { R.err = mfl_dup_arena(stage, strlen(stage)); free(req); return R; }
         mfl_sock_writeall(fd, req, rl);
-        raw = mfl_sock_readall(fd, &rlen);
+        raw = mfl_http_readall(NULL, fd, &rlen, &ended);
         MFL_CLOSESOCK(fd);
     }
     free(req);
 
+    const char* cut = ended == MFL_HTTP_IDLE ? "timeout" : "truncated";
+    const char* why = NULL;
+    char* msg = raw;
+    size_t mlen = rlen;
+    char* hdrs = NULL;
+    char* body = NULL;
+    size_t bodylen = 0;
     int status = 0;
-    { const char* sp = strchr(raw, ' '); if (sp) status = atoi(sp + 1); }
-    R.status = status;
-    char* hb = strstr(raw, "\r\n\r\n");
-    if (!hb) { R.body = mfl_dup_arena(raw, rlen); free(raw); return R; }
-    size_t hdrlen = (size_t)(hb - raw);
-    char* body = hb + 4;
-    size_t bodylen = rlen - (size_t)(body - raw);
+    for (;;) {
+        if (mlen == 0) { why = ended == MFL_HTTP_IDLE ? "timeout" : "empty"; break; }
+        if (strncmp(msg, "HTTP/", mlen < 5 ? mlen : 5) != 0) { why = "response"; break; }
+        char* hb = strstr(msg, "\r\n\r\n");
+        if (!hb) { why = cut; break; }
+        const char* sp = strchr(msg, ' ');
+        status = (sp && sp < hb) ? atoi(sp + 1) : 0;
+        if (status < 100 || status > 999) { why = "response"; break; }
+        body = hb + 4;
+        bodylen = mlen - (size_t)(body - msg);
+        if (status < 200 && status != 101) { msg = body; mlen = bodylen; continue; } /* interim reply */
+        hdrs = mfl_dup_arena(msg, (size_t)(hb - msg));
+        break;
+    }
+    if (why) { free(raw); free(u.target); return mfl_http_fail(why); }
 
     if (redirects > 0 && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
-        char* hdrs = mfl_dup_arena(raw, hdrlen);
-        char* loc = strcasestr(hdrs, "\nlocation:");
+        const char* loc = mfl_http_header(hdrs, "location");
         if (loc) {
-            loc += strlen("\nlocation:");
-            while (*loc == ' ' || *loc == '\t') loc++;
-            char* e = loc;
-            while (*e && *e != '\r' && *e != '\n') e++;
-            char locurl[2048];
-            size_t ll = (size_t)(e - loc);
-            if (ll > sizeof(locurl) - 1) ll = sizeof(locurl) - 1;
-            memcpy(locurl, loc, ll);
-            locurl[ll] = 0;
-            if (strncmp(locurl, "http", 4) == 0) {
-                free(raw);
-                const char* m = (status == 307 || status == 308) ? method : "GET";
-                const char* rb = (status == 307 || status == 308) ? reqbody : NULL;
-                return mfl_http_do(m, locurl, rb, ctype, extra, redirects - 1);
+            size_t ll = strcspn(loc, "\r\n");
+            while (ll > 0 && (loc[ll - 1] == ' ' || loc[ll - 1] == '\t')) ll--;
+            char* next = ll > 0 ? mfl_http_resolve(&u, loc, ll) : NULL;
+            if (next) {
+                mfl_http_url n;
+                const char* nerr = mfl_http_parse_url(next, &n);
+                if (nerr) { free(next); free(raw); free(u.target); return mfl_http_fail(nerr); }
+                int preserve = (status == 307 || status == 308);
+                const char* m = (preserve || strcmp(method, "HEAD") == 0) ? method : "GET";
+                const char* rb = preserve ? reqbody : NULL;
+                int same = n.tls == u.tls && n.port == u.port && strcasecmp(n.host, u.host) == 0;
+                /* a request body is never re-sent from https to cleartext: the 3xx is returned */
+                if (!(u.tls && !n.tls && rb && *rb)) {
+                    char* safe = same ? NULL : mfl_http_safe_headers(ex);
+                    free(n.target); free(raw); free(u.target);
+                    mfl_http_result R = mfl_http_do(m, next, rb, ctype, safe ? safe : ex, redirects - 1);
+                    free(safe); free(next);
+                    return R;
+                }
+                free(n.target); free(next);
             }
         }
     }
+    free(u.target);
 
-    char* hdrs = mfl_dup_arena(raw, hdrlen);
-    if (strcasestr(hdrs, "transfer-encoding: chunked") || strcasestr(hdrs, "transfer-encoding:chunked")) {
-        size_t dl;
-        char* dec = mfl_chunk_decode(body, bodylen, &dl);
-        R.body = mfl_dup_arena(dec, dl);
-        free(dec);
+    const char* te = mfl_http_header(hdrs, "transfer-encoding");
+    char* dec = NULL;
+    if (strcmp(method, "HEAD") == 0 || status == 101 || status == 204 || status == 304) {
+        bodylen = 0;
+    } else if (te && strcspn(te, "\r\n") >= 7 && strncasecmp(te + strcspn(te, "\r\n") - 7, "chunked", 7) == 0) {
+        size_t dl; int complete;
+        dec = mfl_http_dechunk(body, bodylen, &dl, &complete);
+        if (!complete) why = cut;
+        body = dec; bodylen = dl;
     } else {
-        char* cl = strcasestr(hdrs, "content-length:");
+        const char* cl = mfl_http_header(hdrs, "content-length");
         if (cl) {
-            size_t want = (size_t)strtoul(cl + strlen("content-length:"), NULL, 10);
-            if (want < bodylen) bodylen = want;
+            char* e;
+            unsigned long long want = strtoull(cl, &e, 10);
+            if (!isdigit((unsigned char)*cl) || (*e && !strchr(" \t\r\n", *e))) why = "response";
+            else if (want > (unsigned long long)bodylen) why = cut;
+            else bodylen = (size_t)want;
+        } else if (ended != MFL_HTTP_EOF) {
+            why = ended == MFL_HTTP_IDLE ? "timeout" : "read";
         }
-        R.body = mfl_dup_arena(body, bodylen);
     }
+    /* MFL strings end at a NUL, so such a body cannot be returned whole */
+    if (!why && memchr(body, 0, bodylen)) why = "nul";
+    mfl_http_result R;
+    if (why) R = mfl_http_fail(why);
+    else {
+        R.status = status;
+        R.body = mfl_dup_arena(body, bodylen);
+        R.err = mfl_dup_arena("", 0);
+    }
+    free(dec);
     free(raw);
     return R;
 }
 
 static char* mfl_https_get(const char* url) {
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
-    char* b = mfl_http_do("GET", url, NULL, NULL, "", 5).body;
+    char* b = mfl_http_do("GET", url, NULL, NULL, "", (int)mfl_http_env("MFL_HTTP_MAX_REDIRECTS", 5)).body;
     if (mfl_rr_mode == 1) mfl_rr_io_log_bytes(b ? b : "", b ? strlen(b) : 0);
     return b;
 }
 static char* mfl_https_post(const char* url, const char* body) {
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
-    char* b = mfl_http_do("POST", url, body, "application/json", "", 5).body;
+    char* b = mfl_http_do("POST", url, body, "application/json", "", (int)mfl_http_env("MFL_HTTP_MAX_REDIRECTS", 5)).body;
     if (mfl_rr_mode == 1) mfl_rr_io_log_bytes(b ? b : "", b ? strlen(b) : 0);
     return b;
 }
 static mfl_http_result mfl_http_get(const char* url) {
     if (mfl_rr_mode == 2) return mfl_rr_pop_http();
-    mfl_http_result R = mfl_http_do("GET", url, NULL, NULL, "", 5);
+    mfl_http_result R = mfl_http_do("GET", url, NULL, NULL, "", (int)mfl_http_env("MFL_HTTP_MAX_REDIRECTS", 5));
     if (mfl_rr_mode == 1) mfl_rr_log_http(R);
     return R;
 }
@@ -5656,7 +6365,7 @@ static mfl_http_result mfl_http_request(const char* method, const char* url, mfl
         if (mfl_rr_mode == 1) mfl_rr_log_http(E);
         return E;
     }
-    mfl_http_result R = mfl_http_do(method, url, body, NULL, hb, 5);
+    mfl_http_result R = mfl_http_do(method, url, body, NULL, hb, (int)mfl_http_env("MFL_HTTP_MAX_REDIRECTS", 5));
     if (mfl_rr_mode == 1) mfl_rr_log_http(R);
     free(hb);
     return R;
@@ -5730,6 +6439,10 @@ static int64_t mfl_wss_open_real(const char* url, const char* extra) {
     char host[256] = {0}, path[2048] = {0};
     int port = 443;
     const char* p = url;
+    /* the URL goes into the request line and Host header: no control characters
+       or spaces, and nothing silently truncated */
+    for (const unsigned char* c = (const unsigned char*)url; *c; c++) if (*c <= 0x20 || *c == 0x7f) return 0;
+    if (strlen(url) >= sizeof(path)) return 0;
     if (strncmp(p, "wss://", 6) == 0) p += 6;
     else if (strncmp(p, "ws://", 5) == 0) return 0; /* TLS only */
     else return 0;
@@ -5819,9 +6532,19 @@ static int64_t mfl_wss_send(int64_t h, const char* msg) {
     return r;
 }
 
+/* the largest message accepted from a peer, in bytes: MFL_WS_MAX_MESSAGE,
+   default 64 MiB. */
+static uint64_t mfl_ws_max_message(void) {
+    const char* e = getenv("MFL_WS_MAX_MESSAGE");
+    long long v = (e && *e) ? atoll(e) : 0;
+    return v > 0 ? (uint64_t)v : (uint64_t)64 * 1024 * 1024;
+}
+
 /* core: block until a full message; returns a malloc'd buffer (caller frees) and
    its length via *outlen, or NULL on close/error. Replies to pings, ignores
-   pongs, reassembles fragments. An empty message returns a non-NULL 1-byte buf. */
+   pongs, reassembles fragments. An empty message returns a non-NULL 1-byte buf.
+   A frame that would take the message past the limit is refused before anything
+   is allocated for it (close 1009). */
 static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
     *outlen = 0;
     if (!w) return NULL;
@@ -5846,7 +6569,13 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
         }
         unsigned char mk[4] = {0,0,0,0};
         if (masked && mfl_ssl_read_n(w->ssl, mk, 4) < 0) { free(msg); return NULL; }
+        if (len > mfl_ws_max_message() - (uint64_t)mlen) {
+            static const unsigned char too_big[2] = {0x03, 0xF1}; /* 1009 */
+            mfl_ws_frame(w, 0x8, too_big, 2);
+            free(msg); return NULL;
+        }
         unsigned char* pl = (unsigned char*)malloc(len ? len : 1);
+        if (!pl) { free(msg); return NULL; }
         if (len && mfl_ssl_read_n(w->ssl, pl, len) < 0) { free(pl); free(msg); return NULL; }
         if (masked) for (uint64_t k = 0; k < len; k++) pl[k] ^= mk[k & 3];
 
@@ -5854,7 +6583,8 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
         if (opcode == 0xA) { free(pl); continue; }                                /* pong */
         if (opcode == 0x8) { mfl_ws_frame(w, 0x8, pl, len); free(pl); free(msg); return NULL; } /* close */
 
-        unsigned char* nm = (unsigned char*)realloc(msg, mlen + len);
+        unsigned char* nm = (unsigned char*)realloc(msg, mlen + len ? mlen + len : 1);
+        if (!nm) { free(pl); free(msg); return NULL; }
         msg = nm;
         if (len) memcpy(msg + mlen, pl, len);
         mlen += len;
@@ -5999,6 +6729,8 @@ static int64_t mfl_ws_open_real(const char* url, const char* extra) {
     char host[256] = {0}, path[2048] = {0}, hosthdr[300] = {0};
     int port = 80;
     const char* p = url;
+    for (const unsigned char* c = (const unsigned char*)url; *c; c++) if (*c <= 0x20 || *c == 0x7f) return 0;
+    if (strlen(url) >= sizeof(path)) return 0;
     if (strncmp(p, "ws://", 5) == 0) p += 5;
     else return 0; /* cleartext only — wss:// is the TLS sibling */
     int i = 0;
@@ -6090,9 +6822,19 @@ static int64_t mfl_ws_send(int64_t h, const char* msg) {
     return r;
 }
 
+/* the largest message accepted from a peer, in bytes: MFL_WS_MAX_MESSAGE,
+   default 64 MiB. */
+static uint64_t mfl_wst_max_message(void) {
+    const char* e = getenv("MFL_WS_MAX_MESSAGE");
+    long long v = (e && *e) ? atoll(e) : 0;
+    return v > 0 ? (uint64_t)v : (uint64_t)64 * 1024 * 1024;
+}
+
 /* core: block until a full message; returns a malloc'd buffer (caller frees) and
    its length via *outlen, or NULL on close/error. Replies to pings, ignores
-   pongs, reassembles fragments. An empty message returns a non-NULL 1-byte buf. */
+   pongs, reassembles fragments. An empty message returns a non-NULL 1-byte buf.
+   A frame that would take the message past the limit is refused before anything
+   is allocated for it (close 1009). */
 static unsigned char* mfl_wst_recv_raw(mfl_wst* w, size_t* outlen) {
     *outlen = 0;
     if (!w) return NULL;
@@ -6117,7 +6859,13 @@ static unsigned char* mfl_wst_recv_raw(mfl_wst* w, size_t* outlen) {
         }
         unsigned char mk[4] = {0,0,0,0};
         if (masked && mfl_wst_read_n(w->fd, mk, 4) < 0) { free(msg); return NULL; }
+        if (len > mfl_wst_max_message() - (uint64_t)mlen) {
+            static const unsigned char too_big[2] = {0x03, 0xF1}; /* 1009 */
+            mfl_wst_frame(w, 0x8, too_big, 2);
+            free(msg); return NULL;
+        }
         unsigned char* pl = (unsigned char*)malloc(len ? len : 1);
+        if (!pl) { free(msg); return NULL; }
         if (len && mfl_wst_read_n(w->fd, pl, len) < 0) { free(pl); free(msg); return NULL; }
         if (masked) for (uint64_t k = 0; k < len; k++) pl[k] ^= mk[k & 3];
 
@@ -6125,7 +6873,8 @@ static unsigned char* mfl_wst_recv_raw(mfl_wst* w, size_t* outlen) {
         if (opcode == 0xA) { free(pl); continue; }                                /* pong */
         if (opcode == 0x8) { mfl_wst_frame(w, 0x8, pl, len); free(pl); free(msg); return NULL; } /* close */
 
-        unsigned char* nm = (unsigned char*)realloc(msg, mlen + len);
+        unsigned char* nm = (unsigned char*)realloc(msg, mlen + len ? mlen + len : 1);
+        if (!nm) { free(pl); free(msg); return NULL; }
         msg = nm;
         if (len) memcpy(msg + mlen, pl, len);
         mlen += len;
@@ -7519,6 +8268,9 @@ func (g *cgen) program(p *Program) (string, error) {
 	// MFL codegens produce this identically, so diffing it verifies the emission logic
 	// without embedding the ~2000-line runtime prelude in MFL.
 	if !g.bodyOnly {
+		if g.library() {
+			out.WriteString("#define MFL_LIBRARY 1\n")
+		}
 		out.WriteString(cRuntime)
 		out.WriteByte('\n')
 		// POSIX socket + tty runtimes: always present for the native target; for the
@@ -7805,7 +8557,13 @@ func (g *cgen) program(p *Program) (string, error) {
 			fmt.Fprintf(&ctor, "    mfl_g_%s = %s;\n", gv.Name, e)
 		}
 		out.WriteString("__attribute__((constructor)) static void mfl_globals_init(void) {\n")
+		if g.library() { // runs while the host loads the library, in its locale
+			out.WriteString("    locale_t _host = mfl_enter_c_locale();\n")
+		}
 		out.WriteString(ctor.String())
+		if g.library() {
+			out.WriteString("    mfl_leave_c_locale(_host);\n")
+		}
 		out.WriteString("}\n")
 	}
 	// wasm reactor has no exit() to flush stdio, so buffered output is lost when an
@@ -7911,6 +8669,9 @@ func (g *cgen) function(inst string) error {
 	fn := g.c.SrcFunc(inst)
 	g.curFn = inst
 	g.buf.WriteString(g.signature(inst) + " {\n")
+	if g.safe { // #719: cleanup runs on every return path
+		g.buf.WriteString("    __attribute__((cleanup(mfl_leave))) char _mfl_frame = mfl_enter();\n")
+	}
 	// Function-entry coverage (#589). Keyed by SOURCE name, so every
 	// monomorphized instance of a generic marks the one function the author wrote.
 	if g.cover {
@@ -8371,7 +9132,11 @@ func (g *cgen) selectStmt(st *SelectStmt, depth int) error {
 	if st.HasDefault {
 		fmt.Fprintf(&g.buf, "{ _sel%d = %d; break; }\n", id, len(st.Cases))
 	} else {
-		fmt.Fprintf(&g.buf, "if (!_selpk%d) { _selpk%d = 1; mfl_dl_block(-1); } mfl_sleep(1);\n", id, id)
+		giveUp := ""
+		if g.library() { // a select polls, so it looks at its scope on each idle turn
+			giveUp = "if (mfl_scope_broken()) { mfl_dl_unblock(); mfl_scope_abort(); } "
+		}
+		fmt.Fprintf(&g.buf, "if (!_selpk%d) { _selpk%d = 1; mfl_dl_block(-1); } %smfl_sleep(1);\n", id, id, giveUp)
 	}
 	indentC(&g.buf, depth+2)
 	g.buf.WriteString("}\n")
@@ -8775,9 +9540,25 @@ func (g *cgen) goStmt(st *GoStmt) error {
 			}
 		}
 	}
+	if g.library() {
+		g.tramp.WriteString(" mfl_scope* _scope;")
+	}
 	g.tramp.WriteString(" };\n")
+	// In a library the call runs in its own function, below mfl_go_guard: the
+	// frame that calls _setjmp must not own the arena the call changes.
+	var callArgs []string
+	for i := 0; i < n; i++ {
+		callArgs = append(callArgs, fmt.Sprintf("s->a%d", i))
+	}
+	if g.library() {
+		fmt.Fprintf(&g.tramp, "static void mfl_go_body_%d(void* p) { struct mfl_go_%d* s = (struct mfl_go_%d*)p; %s(%s); }\n",
+			id, id, id, cname, strings.Join(callArgs, ", "))
+	}
 	fmt.Fprintf(&g.tramp, "static void* mfl_go_run_%d(void* p) { mfl_arena _a = {0}; mfl_arena_cur = &_a; struct mfl_go_%d* s = (struct mfl_go_%d*)p; mfl_gid_path = mfl_path_child(s->_ppath, s->_cidx); mfl_spawn_ctr = 0; free(s->_ppath);\n",
 		id, id, id)
+	if g.library() { // before the arguments are decoded: that parses numbers
+		g.tramp.WriteString("    mfl_enter_c_locale(); /* the thread ends with the goroutine */\n")
+	}
 	for i := 0; i < n; i++ {
 		if j, ok := jsonArgs[i]; ok {
 			fmt.Fprintf(&g.tramp, "    { const char* _p = s->_j%d; s->a%d = %s(&_p); } free(s->_j%d);\n", i, i, j.des, i)
@@ -8800,14 +9581,12 @@ func (g *cgen) goStmt(st *GoStmt) error {
 		}
 		g.tramp.WriteString("    }\n")
 	}
-	g.tramp.WriteString("    " + cname + "(")
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			g.tramp.WriteString(", ")
-		}
-		fmt.Fprintf(&g.tramp, "s->a%d", i)
+	if g.library() {
+		fmt.Fprintf(&g.tramp, "    mfl_scope_cur = s->_scope; mfl_go_guard(mfl_go_body_%d, s); mfl_scope_release(mfl_scope_cur); mfl_scope_cur = NULL;\n", id)
+		g.tramp.WriteString("    free(s); mfl_arena_free(&_a); mfl_dl_finish(); return NULL; }\n")
+	} else {
+		g.tramp.WriteString("    " + cname + "(" + strings.Join(callArgs, ", ") + "); free(s); mfl_arena_free(&_a); mfl_dl_finish(); return NULL; }\n")
 	}
-	g.tramp.WriteString("); free(s); mfl_arena_free(&_a); mfl_dl_finish(); return NULL; }\n")
 
 	// call site: populate every field from the SPAWNING goroutine's (current)
 	// arena, then freeze it against that arena being freed before the new
@@ -8848,6 +9627,9 @@ func (g *cgen) goStmt(st *GoStmt) error {
 		}
 		g.buf.WriteString("        }\n")
 	}
+	if g.library() {
+		g.buf.WriteString("        s->_scope = mfl_scope_retain(mfl_scope_cur);\n")
+	}
 	// CHECK THE SPAWN. Ignoring pthread_create's result means that when the
 	// system is out of threads (EAGAIN — a real possibility under a loaded CI
 	// box or a low RLIMIT_NPROC) the goroutine silently never runs, and the
@@ -8856,7 +9638,11 @@ func (g *cgen) goStmt(st *GoStmt) error {
 	// turns an unreproducible hang into one line naming the cause.
 	fmt.Fprintf(&g.buf, "        pthread_t t;\n")
 	fmt.Fprintf(&g.buf, "        if (pthread_create(&t, NULL, mfl_go_run_%d, s) != 0) {\n", id)
-	g.buf.WriteString("            perror(\"go: pthread_create\"); exit(1);\n")
+	if g.library() { // the host must survive this too
+		g.buf.WriteString("            mfl_scope_release(s->_scope); free(s->_ppath); free(s); mfl_panic(\"go: could not create a thread\");\n")
+	} else {
+		g.buf.WriteString("            perror(\"go: pthread_create\"); exit(1);\n")
+	}
 	g.buf.WriteString("        }\n")
 	g.buf.WriteString("        pthread_detach(t);\n")
 	g.buf.WriteString("    }\n")
@@ -9267,11 +10053,8 @@ func (g *cgen) sliceLit(ex *SliceLit) (string, error) {
 		builder, cast = "mfl_lit_str", "char*"
 	case KInt, KBool:
 		builder, cast = "mfl_lit_i64", "int64_t"
-	case KStruct:
-		return g.structSliceLit(ex)
-	default:
-		// nested-slice elements: build empty + append in source instead
-		return "", fmt.Errorf("non-empty []%s literals are not supported; build with append", ek)
+	default: // struct, slice, map, chan, func, ...: assigned one element at a time
+		return g.arraySliceLit(ex)
 	}
 	return g.seqExprs(ex.Elems, func(names []string) (string, error) {
 		parts := []string{strconv.Itoa(len(ex.Elems))}
@@ -9282,11 +10065,11 @@ func (g *cgen) sliceLit(ex *SliceLit) (string, error) {
 	})
 }
 
-// structSliceLit builds a non-empty []T literal whose element T is a struct:
-// an arena-backed T array sized to the literal, filled one element per
+// arraySliceLit builds a non-empty []T literal whose element T has no variadic
+// builder (struct, slice, map, ...): an arena-backed T array sized to the literal, filled one element per
 // assignment (the same shape the append-based workaround writes by hand),
 // wrapped in an mfl_slice.
-func (g *cgen) structSliceLit(ex *SliceLit) (string, error) {
+func (g *cgen) arraySliceLit(ex *SliceLit) (string, error) {
 	ct := g.c.ElemCType(g.curFn, ex)
 	n := len(ex.Elems)
 	names := make([]string, n)
@@ -10005,6 +10788,11 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		switch {
 		case ef.Ret == "ptr": // void* -> MFL int
 			return fmt.Sprintf("(int64_t)(intptr_t)(%s)", call), nil
+		case ef.Ret == "string":
+			// A C string result is borrowed — the callee may reuse or free its
+			// buffer on a later call (#731). Copy it into the arena so held
+			// strings stay stable; NULL maps to "" like every string op.
+			return fmt.Sprintf("mfl_dup(mfl_s(%s))", call), nil
 		case ef.Ret != "" && !isFFIScalar(ef.Ret):
 			return fmt.Sprintf("mfl_from_%s(%s)", ef.Ret, call), nil
 		}
@@ -10035,6 +10823,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_bytes_index(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "bytes_concat":
 		return fmt.Sprintf("mfl_bytes_concat(%s, %s)", args[0], args[1]), nil
+	case "bytes_xor":
+		return fmt.Sprintf("mfl_bytes_xor(%s, %s)", args[0], args[1]), nil
 	case "zlib_compress":
 		g.usesZlib = true
 		return fmt.Sprintf("mfl_zlib_compress(%s, %s)", args[0], args[1]), nil
@@ -10157,6 +10947,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_contains(%s, %s)", args[0], args[1]), nil
 	case "has_prefix":
 		return fmt.Sprintf("mfl_has_prefix(%s, %s)", args[0], args[1]), nil
+	case "json_valid":
+		return fmt.Sprintf("mfl_json_valid(%s)", args[0]), nil
 	case "has_suffix":
 		return fmt.Sprintf("mfl_has_suffix(%s, %s)", args[0], args[1]), nil
 	case "index":
@@ -10448,6 +11240,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "read_bytes":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_read_bytes(%s)", args[0]), nil
+	case "read_bytes_exact":
+		g.usesNet = true
+		return fmt.Sprintf("mfl_read_bytes_exact(%s, %s)", args[0], args[1]), nil
 	case "write":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_write(%s, %s)", args[0], args[1]), nil
@@ -10457,6 +11252,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		}
 		g.usesNet = true
 		return fmt.Sprintf("mfl_close(%s)", args[0]), nil
+	case "chan_free":
+		return fmt.Sprintf("mfl_chan_free(%s)", args[0]), nil
 	case "input":
 		return "mfl_input()", nil
 	case "read_stdin":

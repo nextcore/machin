@@ -62,6 +62,7 @@ func builtin_cfn(name) (s) {
     if name == "bytes_sub" { s = "mfl_bytes_sub"  return s }
     if name == "bytes_index" { s = "mfl_bytes_index"  return s }
     if name == "bytes_concat" { s = "mfl_bytes_concat"  return s }
+    if name == "bytes_xor" { s = "mfl_bytes_xor"  return s }
     if name == "rand_bytes" { s = "mfl_crypto_rand"  return s }
     if name == "sha256_bytes" { s = "mfl_crypto_sha256"  return s }
     if name == "sha1_bytes" { s = "mfl_crypto_sha1"  return s }
@@ -90,6 +91,7 @@ func builtin_cfn(name) (s) {
     if name == "contains" { s = "mfl_contains"  return s }
     if name == "has_prefix" { s = "mfl_has_prefix"  return s }
     if name == "has_suffix" { s = "mfl_has_suffix"  return s }
+    if name == "json_valid" { s = "mfl_json_valid"  return s }
     if name == "index" { s = "mfl_index"  return s }
     if name == "substr" { s = "mfl_substr"  return s }
     if name == "charat" { s = "mfl_charat"  return s }
@@ -158,6 +160,7 @@ func builtin_cfn(name) (s) {
     if name == "udp_sendto" { s = "mfl_udp_sendto"  return s }
     if name == "read" { s = "mfl_read"  return s }
     if name == "read_bytes" { s = "mfl_read_bytes"  return s }
+    if name == "read_bytes_exact" { s = "mfl_read_bytes_exact"  return s }
     if name == "write" { s = "mfl_write"  return s }
     if name == "input" { s = "mfl_input"  return s }
     if name == "read_stdin" { s = "mfl_read_stdin"  return s }

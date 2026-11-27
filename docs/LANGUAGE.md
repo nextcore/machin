@@ -49,7 +49,8 @@ precede an app-specific file), splits the combined text into per-function
 blocks, strips comments, and normalizes each block to the single-line
 canonical form described above. The result is parsed and type-checked before
 it is printed — `encode` fails loudly on a type error rather than emitting a
-broken `.mfl`.
+broken `.mfl`. To canonicalize a single library file of a larger program, use
+`machin encode --no-check lib.src` (text only: no parse, no typecheck).
 
 `framework/` is a worked example of this workflow: `framework/run.sh` builds
 an app's `.mfl` with exactly this pattern —
@@ -180,6 +181,10 @@ func main() {
   the closure. See `examples/complex/counter.mfl` for a closure that mutates
   a captured counter across calls.
 - A function value holds a single return value (or none).
+- A top-level function's name is a value too: `map_slice(xs, double)` is short
+  for `map_slice(xs, func(a) { return double(a) })`. A variable of the same name
+  wins. Builtins, externs, variadic and multi-return functions, and global
+  initializers still need the literal.
 
 ---
 
@@ -468,6 +473,7 @@ first := users[0]                                // value copy
 | `sort_by(xs, less)`         | sort by your own `less(a, b) bool` → a **new** slice; stable; the comparator may capture |
 | `json(x)`                   | serialize any value to a JSON string         |
 | `parse(s, T{})`             | parse a JSON string into a value of `T`'s type |
+| `json_valid(s)`             | strict RFC 8259 check of the whole string → `bool` (nesting ≤ 512); syntax only |
 | `json_get(json, path)`      | value at a jq-style path → `(value, err)`; `err` is `""`/`"notfound"`/`"path"`/`"parse"` — **multi-assign only** |
 | `http_body(req)`            | the body of an HTTP message (after the blank line) |
 | `substr(s, i, j)`           | the substring `s[i:j]` (bounds-clamped)      |
@@ -533,6 +539,8 @@ first := users[0]                                // value copy
 | `byte_at(b, i)`             | byte value 0–255 at index `i` (−1 if out of range) |
 | `bytes_sub(b, start, end)`  | sub-range `[start, end)` of a `bytes` value  |
 | `bytes_concat(a, b)`        | concatenate two `bytes` values               |
+| `bytes_xor(data, key)`      | XOR with a repeating key                     |
+| `read_bytes_exact(fd, n)`   | exactly `n` bytes; empty on EOF/error/timeout |
 | `zlib_compress(b, level)`   | zlib-compress raw `bytes` (`level` 0–9, −1 for default 6) → `bytes`; links `-lz` only when used |
 | `zlib_decompress(b)`        | zlib-decompress a raw zlib stream → `bytes`; empty on an invalid stream |
 | `bytes_index(b, needle, from)` | find `needle` in `b` at/after index `from`, NUL-safe (`-1` if absent); for binary protocols / multipart boundaries |
@@ -705,6 +713,11 @@ title, err := json_get(s, ".title")   // title == `"ship it"`, err == ""
 _, err = json_get(s, ".nope")         // err == "notfound"
 ```
 
+`parse` never reports an error, and `json_get` only scans as far as its path, so
+malformed or truncated input can look valid. Check untrusted input first:
+`if !json_valid(body) { /* answer 400 */ }`. It checks syntax only, not
+whether fields exist or have the right types.
+
 See `examples/complex/json_get.mfl`, and `sqlite_query`'s use of it for
 single-field access on query rows.
 
@@ -743,6 +756,26 @@ v, ok := <-ch   // ok == false once ch is closed and drained
 `for v := range ch { ... }` ranges over a channel, receiving values until it
 is closed and drained — a shorthand for looping on the comma-ok receive.
 
+Channels are malloc'd and are **not** reclaimed by `close` or by any arena —
+a program that keeps making channels grows without bound (~150 bytes each).
+`chan_free(ch)` hands the memory back, including messages still queued in it.
+It is unchecked, like `free`: the channel must not be used afterwards, and no
+other goroutine may hold a reference to it (a receiver blocked on it, or any
+shared use, becomes a use-after-free). Nothing checks this, with or without
+`--safe` or `--race-safe`: misuse can crash with no MFL message, or hang (freeing
+under a blocked receiver), which the deadlock detector does not report. Freeing
+after you have received a goroutine's final send is fine. It fits a channel created and consumed
+inside one iteration of a long-running loop:
+
+```go
+while i < n {
+    c := make(chan int)
+    // ... use c locally ...
+    chan_free(c)
+    i = i + 1
+}
+```
+
 `select { ... }` waits on multiple channel operations at once and runs the
 first case that's ready (a `default` case runs immediately if none are):
 
@@ -760,6 +793,12 @@ default:
 ```
 
 ### HTTP client
+
+A non-empty `err` always comes with status 0 and an empty body, so a truncated
+or unreadable response never looks like success. Redirects to another origin do
+not carry credential headers. Timeouts and the redirect limit are set with
+`MFL_HTTP_TIMEOUT_MS` and `MFL_HTTP_MAX_REDIRECTS`; see §8.1 of
+[`SPEC.md`](../SPEC.md) for the full list of `err` values and rules.
 
 `https_get` and `https_post` return the response body as a string (empty on
 error) and are suitable for quick one-liners.  `http_get` and `http_request`
@@ -842,6 +881,12 @@ the main arena first, so it stays valid after the assigning goroutine or
 
 ---
 
+## Android libraries
+
+`machin build lib.mfl --target android-lib --java-package com.example.app` builds
+the `export func`s as a library with a generated Java class. See
+[ANDROID.md](ANDROID.md).
+
 ## Safety checks (`--safe`)
 
 Passing `--safe` to `machin build` or `machin run` inserts runtime checks for:
@@ -849,6 +894,8 @@ Passing `--safe` to `machin build` or `machin run` inserts runtime checks for:
 - **bounds** — slice/array/string indexing out of range
 - **div-zero** — integer division or modulo by zero
 - **overflow** — integer arithmetic overflow
+- **stack overflow** — runaway recursion prints `panic: stack overflow` and keeps
+  earlier output (depth limit 1,000,000; override with `MFL_MAX_DEPTH`)
 
 ```
 machin build app.mfl --safe
@@ -903,8 +950,14 @@ See `examples/complex/ffi_math.mfl` for the runnable version.
 | `float` / `f64` | `double` |                                        |
 | `f32`    | `float`       |                                             |
 | `bool`   | `int`         |                                             |
-| `string` | `const char*` |                                             |
+| `string` | `const char*` | result is copied (see below)              |
 | `ptr`    | `void*`       | opaque handle, held as `int` in MFL (see below) |
+
+A `string` **result** is copied into managed memory at the call, so the C
+function may return a borrowed pointer (a `static`/reused buffer) and strings
+you already hold don't change on the next call; `NULL` reads as `""`. A C
+function that returns `malloc`'d memory leaks it (there is no ownership
+transfer) — free on the C side, or return `ptr` and manage it yourself.
 
 ### `cstruct` — by-value C structs
 
