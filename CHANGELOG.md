@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.146.3-1
+## v0.146.3-2
 
 **Upstream Sync (v0.146.3) with Memory Safety & Tip-Rewind Engine.**
 - Synced upstream v0.142.1 through v0.146.3 (FFI string copy into managed memory, `mfl_js_str` arena bound, `chan_free` misuse checks, `machweb`/`wsclient` security fixes, `--target android-lib`, `--target wasm-freestanding`, `ushr`, `argon2*`).
