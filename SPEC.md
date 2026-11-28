@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.142.0-5 (Streaming HTTP/SSE, Cleartext WebSockets, IMAP Client & OpenCL Causal Attention)
+Version 0.146.3-1
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
@@ -72,7 +72,10 @@ files of loose, Go-like declaration text (any whitespace, comments allowed),
 concatenates them in the order given, splits the combined text into
 per-function blocks, strips comments, and normalizes each block to one
 canonical line. The result is parsed and type-checked before being printed, so
-`encode` fails on a type error instead of emitting a broken `.mfl`. Passing
+`encode` fails on a type error instead of emitting a broken `.mfl`.
+`--no-check` canonicalizes only (no parse, no typecheck), so one file of a larger
+program — with no `main`, and calls or types defined elsewhere — encodes alone;
+syntax errors then surface only when the whole program is built. Passing
 multiple files lets a shared module (e.g. a framework) precede an
 app-specific file — see [`docs/LANGUAGE.md`](docs/LANGUAGE.md#authoring-machin-encode)
 and [`framework/`](framework/) for a worked example.
@@ -304,6 +307,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `parse_float` | `(string) -> float` | parse a float (0 if not numeric) |
 | `f64_bits` | `(float) -> int` | reinterpret a `float`'s IEEE-754 bits as an `int` (for byte serialization) |
 | `f64_from_bits` | `(int) -> float` | the inverse: an `int` bit pattern → `float` |
+| `ushr` | `(int, int) -> int` | logical (zero-filling) right shift (`>>` is arithmetic); a count outside 0..63 gives 0 |
 | `exit` | `(int) -> ` | terminate the process with a status code |
 | `flush` | `() -> ` | flush buffered stdout (for prompt output through a pipe) |
 | `arena_reset` | `() -> int` | free the current goroutine's value-arena in place (keeps a long-running single-actor server's RSS flat); unchecked — caller asserts no arena value is still reachable (§13) |
@@ -325,6 +329,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `copy` | `(T) -> T` | a value sharing no backing storage with its argument. Slices, maps and structs are rebuilt recursively; scalars and strings are returned as they are (strings are immutable, so a shared pointer is indistinguishable from a private one). A channel or a function value is refused, because a copy of either would be an alias. **The opt-out from §4.2.** |
 | `json` | `(any) -> string` | serialize to JSON |
 | `parse` | `(string, T{}) -> T` | parse JSON into `T`'s type (witness) |
+| `json_valid` | `(string) -> bool` | strict RFC 8259 check of the whole string: one value, no trailing data, valid UTF-8, nesting ≤ 512. `parse` never fails and `json_get` only scans as far as its path, so check untrusted input with this first. Syntax only, not field types. |
 | `json_get` | `(string, string) -> (string, string)` | value at a jq-style path → `(value, err)`; `value` is raw JSON text, `err` is `""`/`"notfound"`/`"path"`/`"parse"`. Multi-assign only. |
 | `http_body` | `(string) -> string` | body of an HTTP message |
 | `substr` | `(string, int, int) -> string` | substring |
@@ -344,6 +349,8 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `byte_at` | `(bytes, int) -> int` | byte value 0–255 at an index (`-1` if out of range) |
 | `bytes_sub` | `(bytes, int, int) -> bytes` | sub-range `[start, end)` |
 | `bytes_concat` | `(bytes, bytes) -> bytes` | concatenate two `bytes` values |
+| `bytes_xor` | `(bytes, bytes) -> bytes` | XOR with a repeating key (empty key: a copy) |
+| `read_bytes_exact` | `(int, int) -> bytes` | exactly n bytes from an fd; empty if it ends, errors or times out first |
 | `zlib_compress` | `(bytes, int) -> bytes` | zlib-compress raw bytes at the given level (`0`-`9`, `-1` for default `6`); links `-lz` only when used |
 | `zlib_decompress` | `(bytes) -> bytes` | zlib-decompress a raw zlib stream back to raw bytes; empty `bytes` on an invalid stream |
 | `rand_bytes` | `(int) -> bytes` | `n` cryptographically-random bytes (CSPRNG) |
@@ -351,6 +358,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `hmac_sha256_bytes` | `(bytes, bytes) -> bytes` | HMAC-SHA256(key, msg) → 32 bytes |
 | `hkdf_sha256` | `(bytes, bytes, bytes, int) -> bytes` | HKDF-SHA256(ikm, salt, info, length) |
 | `pbkdf2_sha256` | `(bytes, bytes, int, int) -> bytes` | PBKDF2-HMAC-SHA256(password, salt, iterations, dklen) |
+| `argon2d` / `argon2i` / `argon2id` | `(bytes, bytes, int, int, int, int) -> bytes` | Argon2 password KDF (RFC 9106) — (password, salt, iterations, memoryKiB, parallelism, outLen) -> outLen-byte key; memoryKiB capped at 4 GiB; empty bytes on bad params/alloc |
 | `x25519_pub` | `(bytes) -> bytes` | X25519 public key from a 32-byte private key |
 | `x25519_shared` | `(bytes, bytes) -> bytes` | X25519 ECDH shared secret (my private, their public) |
 | `ed25519_pub` | `(bytes) -> bytes` | Ed25519 public key from a 32-byte seed |
@@ -389,12 +397,13 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `udp_sendto` | `(int, string, int, bytes) -> int` | send one datagram to host:port; bytes sent, or -1. All-or-nothing — no partial-send loop, unlike `write_bytes` |
 | `udp_recvfrom` | `(int) -> (bytes, string, int)` | receive one datagram as `(payload, sender ip, sender port)`. A timeout or error gives an empty payload with port `0`, so `port != 0` distinguishes it from a datagram that genuinely carried no payload. Multi-assign only. |
 | `listen`, `accept` | `(int) -> int` | open / accept on a TCP socket; `listen` returns `-1` if the port cannot be bound |
-| `read`, `write` | `(int[, string]) -> string\|int` | socket/fd I/O — `read` is one `read(2)` of up to 65535 bytes, not a whole message; loop `read_bytes` (NUL-safe) to reassemble a complete request (see `framework/machweb.src`'s `read_request_bytes`, and issue #91) |
+| `read`, `write` | `(int[, string]) -> string\|int` | socket/fd I/O — concurrent `write`/`write_bytes` calls on one fd run one at a time, so their bytes never interleave; `read` is one `read(2)` of up to 65535 bytes, not a whole message; loop `read_bytes` (NUL-safe) to reassemble a complete request (see `framework/machweb.src`'s `read_request_bytes`, and issue #91) |
 | `close` | `(int\|chan) -> ` | close a socket/fd, or a channel (dispatched by argument) |
+| `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. Double free panics unless a new channel reused the address (then the new one is freed); freeing under a blocked plain receive panics, under a `select` it is not detected; any later use is unchecked (like `free`) |
 | `https_get` | `(string) -> string` | HTTPS GET over TLS; response body ("" on error) |
 | `https_post` | `(string, string) -> string` | HTTPS POST (JSON body) over TLS; response body |
-| `http_get` | `(string) -> (int, string, string)` | GET (plain `http://` or `https://`) returning `(status, body, err)`; `err==""` ⇒ a response, else `"dns"`/`"connect"`/`"tls"`. Multi-assign only. |
-| `http_request` | `(string, string, []string, string) -> (int, string, string)` | authenticated HTTPS: `(method, url, header lines, body)` → `(status, body, err)`. Each header is a `"Key: Value"` line (e.g. `"Authorization: Bearer …"`); caller owns `Content-Type`. A line containing CR or LF is **refused** — nothing is sent and `err` is `"header"` — since it could forge headers or smuggle a second request; an empty line is skipped. Multi-assign only. |
+| `http_get` | `(string) -> (int, string, string)` | GET (plain `http://` or `https://`) returning `(status, body, err)`; `err==""` ⇒ a complete response, else status 0, body "" and a reason (§8.1). Multi-assign only. |
+| `http_request` | `(string, string, []string, string) -> (int, string, string)` | authenticated HTTP(S): `(method, url, header lines, body)` → `(status, body, err)`. Each header is a `"Key: Value"` line (e.g. `"Authorization: Bearer …"`); the caller owns `Content-Type`. A header line holding CR or LF is refused (`err == "header"`). See §8.1. Multi-assign only. |
 | `wss_open` | `(string[, []string]) -> int` | open a `wss://` WebSocket; a connection handle, or 0 on failure. The optional second argument is `"Key: Value"` header lines added to the HTTP/1.1 upgrade request (e.g. `"Authorization: Bearer …"` for a server that authenticates the handshake); a line containing CR or LF is refused, returning 0 without dialling |
 | `wss_send` | `(int, string) -> int` | send a text message on a WebSocket |
 | `wss_recv` | `(int) -> string` | next message (blocks); `""` on close (auto ping/pong) |
@@ -415,6 +424,35 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `tls_write` | `(int, string) -> int` | write to a tls handle |
 | `tls_write_bytes` | `(int, bytes) -> int` | write raw bytes to a tls handle, NUL-safe |
 | `tls_close` | `(int) -> int` | shut down a tls handle and close its underlying fd |
+
+### 8.1 HTTP client
+
+**HTTP client** (`http_get`, `http_request`, `https_get`, `https_post`).
+`err` is `""` only for a complete response; otherwise status is 0, the body is
+`""`, and `err` is one of `dns`, `connect`, `tls`, `timeout`, `url`, `scheme`,
+`method`, `header`, `empty` (closed without a reply), `truncated` (closed before
+the headers, `Content-Length` or last chunk were complete), `response` (not
+HTTP), `read` (the connection broke) or `nul` (the body has a zero byte, which a
+string cannot hold). A body delimited only by the connection closing cannot be
+checked for truncation. `https_get`/`https_post` return `""` for all of these.
+
+The method must be an HTTP token. A URL with a control character, `user@`
+part or invalid port is refused; spaces in the path or query are sent as `%20`.
+Redirects are followed (relative `Location` included). A redirect that changes
+scheme, host or port forwards only these caller headers: `Accept`,
+`Accept-Charset`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`,
+`Content-Encoding`, `Content-Language`, `Content-Type`, `Pragma`, `Range`,
+`User-Agent` and the `If-*` conditionals. A 307/308 re-sends the body, also to
+another host, except from `https` to `http`, where the 3xx is returned instead.
+
+| environment variable | default | meaning |
+|---|---|---|
+| `MFL_HTTP_TIMEOUT_MS` | 300000 | longest wait on one socket step (connect, TLS handshake, each send or receive); not a total deadline, and DNS is not covered (nor is connect on Windows). 0 disables |
+| `MFL_HTTP_MAX_REDIRECTS` | 5 | redirects followed; 0 returns the 3xx |
+| `MFL_WS_MAX_MESSAGE` | 67108864 | largest message `ws_recv`/`wss_recv` (and `_bin`) accept; a larger one closes the connection (1009) and reads as closed |
+
+`ws_open`/`wss_open` return 0 for a URL with spaces or control characters, or
+one of 2048 bytes or more.
 
 ---
 
@@ -478,6 +516,14 @@ incrementing a captured local on each call. Function values hold a single return
 value (or none). Compilation is by closure conversion (lambda-lifting): a
 literal becomes a top-level function plus an environment of pointers to the
 captured cells.
+
+A **top-level function's name** is also a value: `apply(double, 4)` means
+`apply(func(a) { return double(a) }, 4)`, and works wherever a literal does,
+including as an FFI callback. A local, parameter, or global of the same name
+takes precedence (locals are function-scoped, so one declared anywhere in a
+function hides the name throughout it). Builtins, externs, variadic functions,
+multi-return functions, and names in a global initializer are not values; the
+diagnostic says to write the literal.
 
 ### 11.2 Generics
 
@@ -575,6 +621,14 @@ id(42); id("hi"); id(3.14)   // → three native functions
   integer division/modulo by zero, or integer `+`/`-`/`*` overflow prints a
   `panic:` message to stderr and exits non-zero. `--safe` is opt-in; the default
   build has zero check overhead.
+- `--safe` also stops runaway recursion with `panic: stack overflow`, keeping
+  output already printed. It fires when a thread is nearly out of stack, or at a
+  call depth of 1,000,000 (override with the `MFL_MAX_DEPTH` environment
+  variable). The count also covers recursion the C compiler would otherwise turn
+  into an endless loop, so a legitimate tail recursion deeper than that needs the
+  override. Call-heavy code runs measurably slower. Under `--target wasm` the
+  runtime's own stack trap normally fires first. The self-hosted compiler has no
+  safe mode.
 
 ---
 
@@ -683,6 +737,12 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   library with transitive dependencies). `link ":libname.a"` forces a static
   archive over a shared `.so`.
 - `cflags "..."` — passes extra flags (e.g. `-I`/`-L` paths) to the C compiler.
+  Machine-specific paths belong on the command line instead, so the source stays
+  portable: `machin build --cflags "-I<dir>" --ldflags "-L<dir>"` (repeatable;
+  values split on spaces; `CFLAGS`/`LDFLAGS` environment variables are not read).
+  `--static-link <name>` links `lib<name>.a` in place of `-l<name>` for a library
+  the program links, searching the `-L` directories and then the compiler's own
+  path, and fails if no archive is found. These apply to native builds only.
 - A block must declare at least one `fn` or `cstruct` — `header`/`link`/`cflags`
   are modifiers, not declarations. A **types-only** block (cstructs, no fns) is
   allowed: it shares C layouts across modules or declares types whose functions
@@ -739,9 +799,18 @@ opaque handle held as an `int`** (the pointer value, round-tripped through
 window/texture handles, etc. `ptr` and `string` may not be `cstruct` fields
 (only numeric scalars).
 
+A `string` **result** is copied into machin-managed memory at the call site, so
+the C side may return a borrowed pointer — a string literal, a `static` buffer,
+or a buffer the callee reuses on its next call — and strings MFL already holds
+stay stable (MFL strings are immutable values). A `NULL` return reads as `""`.
+The cost: a C function that returns `malloc`'d memory has no way to hand
+ownership to MFL — the copy leaks the original buffer — so bridges that
+allocate should free on the C side (or return a `ptr` and manage it by hand).
+
 A call to a declared name compiles to a **direct C call**: scalar arguments are
 cast to their C type, `ptr` arguments to `void*`, and struct arguments are
-marshaled into the C layout (struct/`ptr` returns are converted back). The call
+marshaled into the C layout (struct returns are converted back, `string`
+results copied, `ptr` returns held as an `int`). The call
 is type-checked against the declared arity/types like any other.
 
 Phases 1–3 (scalars, **by-value structs**, **opaque handles/pointers**) are

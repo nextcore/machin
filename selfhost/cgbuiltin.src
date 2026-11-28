@@ -27,7 +27,7 @@ func reset_features() {
 
 func is_crypto_builtin(name) (b) {
     b = 0
-    if name == "rand_bytes" || name == "sha256_bytes" || name == "sha1_bytes" || name == "hmac_sha256_bytes" || name == "hkdf_sha256" || name == "pbkdf2_sha256" { b = 1  return b }
+    if name == "rand_bytes" || name == "sha256_bytes" || name == "sha1_bytes" || name == "hmac_sha256_bytes" || name == "hkdf_sha256" || name == "pbkdf2_sha256" || name == "argon2d" || name == "argon2i" || name == "argon2id" { b = 1  return b }
     if name == "x25519_pub" || name == "x25519_shared" || name == "ed25519_pub" || name == "ed25519_sign" || name == "ed25519_verify" { b = 1  return b }
     if name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" || name == "aes_cbc_encrypt" || name == "aes_cbc_decrypt" { b = 1  return b }
     // NB: sha256/hmac_sha256 (string variants -> mfl_sha256/mfl_hmac_sha256) are in the
@@ -62,12 +62,16 @@ func builtin_cfn(name) (s) {
     if name == "bytes_sub" { s = "mfl_bytes_sub"  return s }
     if name == "bytes_index" { s = "mfl_bytes_index"  return s }
     if name == "bytes_concat" { s = "mfl_bytes_concat"  return s }
+    if name == "bytes_xor" { s = "mfl_bytes_xor"  return s }
     if name == "rand_bytes" { s = "mfl_crypto_rand"  return s }
     if name == "sha256_bytes" { s = "mfl_crypto_sha256"  return s }
     if name == "sha1_bytes" { s = "mfl_crypto_sha1"  return s }
     if name == "hmac_sha256_bytes" { s = "mfl_crypto_hmac256"  return s }
     if name == "hkdf_sha256" { s = "mfl_crypto_hkdf"  return s }
     if name == "pbkdf2_sha256" { s = "mfl_crypto_pbkdf2"  return s }
+    if name == "argon2d" { s = "mfl_crypto_argon2d"  return s }
+    if name == "argon2i" { s = "mfl_crypto_argon2i"  return s }
+    if name == "argon2id" { s = "mfl_crypto_argon2id"  return s }
     if name == "x25519_pub" { s = "mfl_crypto_x25519_pub"  return s }
     if name == "x25519_shared" { s = "mfl_crypto_x25519_shared"  return s }
     if name == "ed25519_pub" { s = "mfl_crypto_ed25519_pub"  return s }
@@ -87,6 +91,7 @@ func builtin_cfn(name) (s) {
     if name == "contains" { s = "mfl_contains"  return s }
     if name == "has_prefix" { s = "mfl_has_prefix"  return s }
     if name == "has_suffix" { s = "mfl_has_suffix"  return s }
+    if name == "json_valid" { s = "mfl_json_valid"  return s }
     if name == "index" { s = "mfl_index"  return s }
     if name == "substr" { s = "mfl_substr"  return s }
     if name == "charat" { s = "mfl_charat"  return s }
@@ -155,6 +160,7 @@ func builtin_cfn(name) (s) {
     if name == "udp_sendto" { s = "mfl_udp_sendto"  return s }
     if name == "read" { s = "mfl_read"  return s }
     if name == "read_bytes" { s = "mfl_read_bytes"  return s }
+    if name == "read_bytes_exact" { s = "mfl_read_bytes_exact"  return s }
     if name == "write" { s = "mfl_write"  return s }
     if name == "input" { s = "mfl_input"  return s }
     if name == "read_stdin" { s = "mfl_read_stdin"  return s }
@@ -222,11 +228,13 @@ func cg_builtin(iid, call_idx, callee, names) (out) {
     if callee == "float" { out = "((double)(" + names[0] + "))"  return out }
     if callee == "f64_bits" { out = "mfl_f64_bits((double)(" + names[0] + "))"  return out }
     if callee == "f64_from_bits" { out = "mfl_f64_from_bits((int64_t)(" + names[0] + "))"  return out }
+    if callee == "ushr" { out = "mfl_ushr(" + names[0] + ", " + names[1] + ")"  return out }
     if callee == "close" {
         if node_kind(iid, argn[0]) == 9 { out = "mfl_chan_close(" + names[0] + ")"  return out }
         out = "mfl_close(" + names[0] + ")"
         return out
     }
+    if callee == "chan_free" { out = "mfl_chan_free(" + names[0] + ")"  return out }
     if callee == "has" { ik, sk := map_key_args(iid, argn[0], names[1])  out = "mfl_map_has(" + names[0] + ", " + ik + ", " + sk + ")"  return out }
     if callee == "delete" { ik, sk := map_key_args(iid, argn[0], names[1])  out = "mfl_map_del(" + names[0] + ", " + ik + ", " + sk + ")"  return out }
     if callee == "append" {

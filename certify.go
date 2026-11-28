@@ -237,8 +237,16 @@ func jsonEscape(s string) string {
 			b.WriteString(`\t`)
 		case '\r':
 			b.WriteString(`\r`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
 		default:
-			b.WriteByte(c)
+			if c < 0x20 {
+				fmt.Fprintf(&b, `\u%04x`, c)
+			} else {
+				b.WriteByte(c)
+			}
 		}
 	}
 	b.WriteByte('"')
@@ -248,10 +256,7 @@ func jsonEscape(s string) string {
 // certifyProgram runs translation validation over every representative function.
 // decls are the (normalized) source function strings, used to build the harness.
 func certifyProgram(prog *Program, c *Checker, decls []string) (certReport, error) {
-	funcs := map[string]*FuncDecl{}
-	for _, f := range prog.Funcs {
-		funcs[f.Name] = f
-	}
+	funcs := interpFuncs(prog)
 	structs := c.structs
 
 	var probes []certProbe

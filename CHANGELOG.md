@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.146.3-1
+
+**Upstream Sync (v0.146.3) with Memory Safety & Tip-Rewind Engine.**
+- Synced upstream v0.142.1 through v0.146.3 (FFI string copy into managed memory, `mfl_js_str` arena bound, `chan_free` misuse checks, `machweb`/`wsclient` security fixes, `--target android-lib`, `--target wasm-freestanding`, `ushr`, `argon2*`).
+- Retained Nextcore additions: `mfl_release` drop-on-last-use, `AnalyzeOwnership`, `DetectLoopAllocations`, `mfl_realloc_owned` tip-growth, and zero-copy slice views.
+
 ## v0.142.0-5
 
 **Upstream Sync: Streaming HTTP/SSE, Cleartext WebSockets, IMAP Client & OpenCL Causal Attention.**
@@ -37,6 +43,252 @@
 **Upstream Sync (v0.142.0) with Memory Safety & Tip-Rewind Engine.**
 - Synced upstream v0.141.0 and v0.142.0 features, including Windows feature-complete target (`#517`), vendored TRE POSIX regex, XEdDSA via MinGW libsodium, `framework/json.src`, dependency-ordered struct typedefs, and `machin check --all`.
 - Retained Nextcore additions: static liveness analysis, drop-on-last-use `mfl_release` tip-rewind memory recycling, escape analysis for named returns/function args, and compile-time use-after-move detection.
+## v0.146.3
+
+**Web security fix and two WebSocket fixes. Upgrade if your program uses
+`framework/machweb.src` or WebSockets, and rebuild it: the fixes are compiled
+into your binary, including the framework files. Re-copy vendored copies of
+`machweb.src`, `ws.src` and `wsclient.src`.**
+
+Security (#746):
+
+- `framework/machweb.src` now checks every value that goes into a response head,
+  on both `serve` and `serve_tls`, including `Response` fields set directly. It
+  also checks the arguments of the cookie and header helpers, and keeps
+  server-sent event framing.
+
+Behavior changes from that fix:
+
+- A response is refused if `status`, `ctype`, `location`, a `cookies` entry or an
+  `extra` entry holds CR or LF, or an `extra` entry is empty. `set_cookie` refuses
+  CR, LF and `;` in the name or value and `=` in the name; `clear_cookie` the same
+  for the name; `with_header` refuses CR and LF, and `:` in the name. Encode
+  arbitrary cookie values (`url_encode`).
+- A refused response is replaced by `500 Internal Server Error` (`text/plain`,
+  body `internal server error`), a stream function is not called, and stderr gets
+  `machweb: response refused: <field>`.
+- `sse_data` and `sse_comment` treat CRLF, CR and LF as line breaks and prefix
+  every line. `sse_event` with CR or LF in the event name writes nothing and
+  returns -1.
+- `Response` has a new field, `refused`.
+
+WebSockets:
+
+- **Fixed:** a pong could be written inside a partly sent message when the peer
+  was behind on reading, corrupting the stream (#747). Concurrent `write` /
+  `write_bytes` calls on one fd, and the `ws_*` client builtins, now write one at
+  a time. A slow peer delays only writers to its own connection.
+- **Changed:** `close()` on an fd that another goroutine is writing still returns
+  at once, but the descriptor is closed when that write returns.
+- **Not covered:** `wss_*` and TLS handles.
+- **Fixed:** `framework/wsclient.src` dropped the connection on a frame whose
+  16-bit length was 127 (#748).
+
+## v0.146.2
+
+**`chan_free` in the self-hosted compiler, and checks for some of its misuse
+(#740).**
+
+- **New:** the self-hosted compiler supports `chan_free`.
+- **Changed:** a double `chan_free`, and freeing a channel while a goroutine is
+  blocked in a plain receive on it, now panic. The checks are partial: a double
+  free is missed if a new channel reused the address (the new channel is then
+  freed), and a goroutine waiting in `select` is not detected. Any later use of a
+  freed channel is still unchecked.
+- Channels are still not freed automatically (#740).
+- **Docs:** the limits above, and a channel-lifetime gotcha in the
+  `machin-backend` skill.
+
+## v0.146.1
+
+**Completes the v0.146.0 WebSocket fix (#734). Rebuild any program that composes
+`framework/ws.src`.**
+
+- **Fixed:** `framework/ws.src` still kept a little memory for every control
+  frame (ping, pong) until the next data message, so a peer sending only control
+  frames could grow the server without limit.
+- **Fixed:** `ws_recv` / `wss_recv` counted a ping against
+  `MFL_WS_MAX_MESSAGE`, closing a valid fragmented message near the limit.
+- **Changed:** `ws_recv` / `wss_recv` treat a frame with a reserved opcode as a
+  failed connection instead of appending it to the message.
+- **Fixed:** `httpstream.src` and `wsclient.src` now refuse every control byte
+  and DEL in a request line, not only spaces, tabs and line breaks.
+- **Fixed:** in `ws.src`, a stream cut after the first header byte now ends the
+  connection instead of letting a later read start mid-frame.
+- **Fixed:** `read_bytes_exact` reports progress as data arrives, so
+  `MFL_DL_STRICT` does not mistake a slow transfer for a deadlock.
+
+## v0.146.0
+
+**HTTP client and WebSocket hardening. Upgrade if your program uses
+`http_request` with credentials, builds request URLs from untrusted input, or
+serves or consumes WebSockets. Rebuild it: the fixes are compiled into your
+binary, including `framework/ws.src`.**
+
+Security:
+
+- A redirect that changes scheme, host or port no longer forwards credential
+  headers (#733).
+- Control characters in an HTTP method or URL are refused, as are spaces and
+  control characters in WebSocket client URLs and in `httpstream.src` /
+  `wsclient.src` requests (#733).
+- WebSocket resource exhaustion: `framework/ws.src` now uses memory proportional
+  to the message and enforces a maximum size before reading it; the `ws_recv` /
+  `wss_recv` builtins and `wsclient.src` bound what a peer can send (#734).
+
+HTTP client (#735): idle timeout; truncated, empty, malformed and NUL-containing
+responses are errors; relative redirects are followed; a query without a path is
+kept; `Host` carries a non-default port; long paths are no longer cut at 2047
+bytes.
+
+`framework/ws.src` (#736): fragmented messages are reassembled; protocol
+violations close the connection; new `ws_next_message` returns bytes.
+
+New builtins: `bytes_xor`, `read_bytes_exact`. A program that defines a function
+with either name must rename it.
+
+**Behavior changes** (programs keep compiling, apart from that name clash):
+
+- `err != ""` (status 0, body `""`) is now returned where a 200 and a partial or
+  cut body used to be: `truncated`, `empty`, `response`, `read`, `nul`.
+  `https_get` / `https_post` return `""` in those cases. Binary downloads with
+  zero bytes fail with `nul` instead of returning a cut string.
+- New `err` values: also `timeout`, `url`, `method`, `scheme` (an unknown scheme
+  used to report `dns`). A URL with `user:password@` is refused (`url`).
+- Requests now time out after 300 s of silence (`MFL_HTTP_TIMEOUT_MS`, 0 for the
+  old wait-forever).
+- Cross-origin redirects (including `http` to `https`) forward only an allowlist
+  of headers (`SPEC.md` §8.1), so custom headers are dropped too. A
+  307/308 from `https` to `http` with a body is returned, not followed.
+  `MFL_HTTP_MAX_REDIRECTS=0` disables following.
+- Relative redirects that returned a 3xx are now followed. `HEAD` stays `HEAD`
+  across redirects. Interim 1xx replies are skipped. Spaces in a path or query
+  are sent as `%20`. `Host` includes a non-default port (check signature schemes
+  or virtual hosts that assumed otherwise).
+- `ws_recv` / `wss_recv`: messages over 64 MiB (`MFL_WS_MAX_MESSAGE`) now read as
+  closed.
+- `ws.src`: messages over 16 MiB (`ws_set_max_message`) are refused;
+  `ws_next_text` ends the connection on a message with a zero byte instead of
+  cutting it; unmasked frames are refused on connections made by `ws()` (a `ws_conn(fd)`
+  you build still accepts them, so client-side use keeps working);
+  `ws_frame_in` reads exactly one
+  frame (fragments are returned unassembled, as before) and now enforces the
+  limits; the `WSConn.buf` field is gone (replaced by internal state).
+- `ws.src` adds the names `ws_fail`, `ws_drop`, `ws_header`, `ws_payload`,
+  `ws_control`, `ws_next_message`, `ws_set_max_message` and `ws_max_message`, and
+  removes `ws_fill` and `ws_take`.
+- Apps that carry their own copy of `ws.src` are not fixed by upgrading machin:
+  copy the new file over it.
+- `wsclient.src`: a fragmented message over 64 MiB in total is refused;
+  `wsc_open` refuses a host or path with spaces or line breaks.
+- `framework/ws.src` now uses `escape()`. (The self-hosted compiler could not
+  build machweb programs before this release and still cannot.)
+
+Also in this release:
+
+- **Fixed:** a `string` returned by an `extern fn` was not copied, so strings
+  already held could change or dangle (#731). `NULL` now reads as `""`. A C
+  function that returns `malloc`'d memory now leaks it: free it on the C side or
+  declare the result `ptr`.
+- **Fixed:** `android-lib` code ran in the host app's locale. A validation
+  pattern such as `[a-z]` could accept accented letters, and with a comma-decimal
+  locale `json()` wrote invalid JSON and `parse_float("1.5")` returned 1. Library
+  calls and goroutines now run in the `C` locale.
+
+## v0.145.0
+
+**Android libraries, and two leaks and a path that stood in their way.**
+
+- **New: `chan_free(ch)`** frees a channel and any messages still queued in it
+  (#724). Channels are still not freed automatically. It is unchecked, like
+  `free`: use after free, double free, or freeing a channel another goroutine
+  still uses can crash or hang, even with `--safe`. Not in the self-hosted
+  compiler.
+- **New: `--target android-lib`** builds an MFL program as `libmfl.so` plus the
+  Java class that calls it (needs the Android NDK). A panic becomes a Java
+  exception instead of ending the app, including panics on goroutines. See
+  `docs/ANDROID.md` for what it supports and what can still hang.
+- **Fixed:** `exec()` wrote its capture files to a hardcoded `/tmp`, so it
+  returned -1 where there is none, as on Android (#725). It now uses `$TMPDIR`,
+  falling back to `/tmp`. The self-hosted `run` does the same. Not on Windows.
+- **Fixed:** every finished goroutine leaked its id string, about 31 bytes each
+  (#724, goroutine half).
+
+## v0.144.3
+
+**The other copies of JSON string escaping (follow-up to #715).**
+
+- **Fixed (regression in v0.144.0):** `machin certify` reported `MISCOMPILED` for
+  correct code returning a string with a control character: its own copy of
+  `json()` escaping had not been updated.
+- **Fixed:** the escapers in the `bson`, `caldav`, `mysql`, `redis` and
+  `postgres` frameworks left control characters raw, so query results and decoded
+  documents could be invalid JSON.
+
+## v0.144.2
+
+**Output is kept when a program deadlocks.**
+
+- **Fixed:** the deadlock detector discarded buffered output: with stdout piped,
+  everything printed before the deadlock was lost, as was the tail of a
+  `--record` trace.
+
+## v0.144.1
+
+**Nested slice literals, and a diagnostic for runaway recursion (#718 #719).**
+
+- **Fixed:** `[][]T{...}` did not parse (#718); slice literals of maps and
+  channels failed too. Non-empty literals now work for any element type, in the
+  self-hosted compiler as well (including `[]struct`, which it used to decline).
+- **`--safe` reports stack overflow** (#719): `panic: stack overflow`, exit 1,
+  with earlier output kept, instead of a bare segfault or an endless loop. It
+  fires when stack space runs low or at depth 1,000,000 (`MFL_MAX_DEPTH`).
+- **Behaviour change in `--safe`:** a tail recursion deeper than 1,000,000 that
+  the optimizer had turned into a loop now panics unless `MFL_MAX_DEPTH` is
+  raised. Call-heavy code is slower (about 2x on a recursion benchmark).
+  Default builds are unchanged.
+
+## v0.144.0
+
+**JSON: valid output, and a way to reject invalid input (#715 #716).**
+
+- **Fixed:** `json()` wrote most control characters as raw bytes, producing
+  invalid JSON — one `%01` in a request could break an echoed response. All of
+  U+0000-U+001F are now escaped (SQLite row JSON too).
+- **Fixed:** `parse` decoded `\b` and `\f` as the letters `b` and `f`.
+- **`json_valid(s) -> bool`** (#716): strict RFC 8259 check of the whole string
+  (no trailing data, valid UTF-8, nesting <= 512). `parse` and `json_get` behave
+  as before; check untrusted input first. Syntax only, not field types. Works
+  with the self-hosted compiler too.
+
+## v0.143.0
+
+**Four walls hit by a JS -> MFL transpiler (machin-js), cleared (#710 #711 #712 #713).**
+
+- **A top-level function name is a value** (#710): `serve(8080, handle)`,
+  `sort_by(xs, less)` and FFI callbacks work; it means a func literal forwarding
+  to the function. A local, parameter or global of the same name wins. Builtins,
+  externs, variadic and multi-return functions, and global initializers still need
+  the literal, and the error now says so instead of `undefined variable`.
+  Mirrored in the self-hosted compiler.
+- **Fixed:** a func literal inside a `select` case failed with
+  `unknown expression *main.FuncLit` — closure conversion never walked `select`.
+- **`machin encode --no-check`** (#711) canonicalizes without parsing or
+  typechecking, so one library file with no `main` encodes alone.
+- **`machin guide`** (#712): every builtin now carries `params`, `variadic` and
+  `returns` beside `sig`; `guide --framework <name>` lists a module's functions
+  and structs with types inferred from its source. `flags`, `httpstream`, `redis`
+  and `wsclient` cannot be typed without a calling program and report
+  `typed: false` with `any`. `mmap_file`'s signature now reads `(int, int)`.
+- **`machin build --cflags/--ldflags/--static-link <name>`** (#713): use a
+  vendored C library, statically if wanted, with no paths in the source.
+  `CFLAGS`/`LDFLAGS` environment variables are still not read.
+- **Behavior change:** `build` and `encode` now reject unknown flags instead of
+  treating them as file names or ignoring them.
+
+## v0.142.1
+
+**JSON decode memory fix — `mfl_js_str` no longer allocates the rest of the document per token.** The string decoder sized its output buffer with `strlen(*p)+1`, i.e. the length of the entire remaining input, so each of N strings in an N-byte document cost ~N bytes of arena plus an O(doc²) `strlen` scan. Real-world blast radius: any CLI parsing a large JSON file (e.g. an 882 KB plugin lockfile) allocated >1 GB of arena and tripped the arena-growth tripwire on every invocation. The buffer is now bounded by the raw token span (a decoded string is never longer than its source token), dropping arena growth to ~input size and decode to linear time.
 
 ## v0.142.0
 

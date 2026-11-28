@@ -66,6 +66,8 @@ func (k Kind) String() string {
 func isNumeric(k Kind) bool { return k == KInt || k == KFloat || k == KNum }
 
 type Checker struct {
+	free map[int]bool // roots of slots no constraint ever typed (before int defaulting)
+
 	parent []int
 	kind   []Kind
 	elem   []int      // for KSlice/KChan slots: the element slot; -1 otherwise
@@ -713,7 +715,18 @@ func CheckAll(p *Program) (*Checker, error) {
 }
 
 func checkImpl(p *Program, allRoots bool) (*Checker, error) {
+	return checkMode(p, allRoots, false)
+}
+
+// checkSurface types a library for `guide --framework` (#712): every function is
+// a root, callers before callees, and c.free records the slots nothing constrained.
+func checkSurface(p *Program) (*Checker, error) {
+	return checkMode(p, true, true)
+}
+
+func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 	c := &Checker{
+		free:        map[int]bool{},
 		funcs:       map[string]*FuncDecl{},
 		funcParam:   map[string][]int{},
 		funcRets:    map[string][]int{},
@@ -910,7 +923,11 @@ func checkImpl(p *Program, allRoots bool) (*Checker, error) {
 		for _, inst := range c.instOrder {
 			instantiated[c.instFn[inst].Name] = true
 		}
-		for _, fn := range p.Funcs {
+		roots := p.Funcs
+		if surface {
+			roots = callersFirst(p.Funcs)
+		}
+		for _, fn := range roots {
 			if instantiated[fn.Name] {
 				continue
 			}
@@ -932,6 +949,9 @@ func checkImpl(p *Program, allRoots bool) (*Checker, error) {
 	// function with no return slots is void.
 	for i := range c.parent {
 		r := c.find(i)
+		if c.kind[r] == KVar {
+			c.free[r] = true // unconstrained; only surfaceType tells it from a real int
+		}
 		if c.kind[r] == KVar || c.kind[r] == KNum {
 			c.kind[r] = KInt
 		}
@@ -1748,6 +1768,32 @@ func (c *Checker) genExpr(fn *FuncDecl, e Expr) (int, error) {
 	return slot, nil
 }
 
+// undefinedIdent explains an unresolved identifier. A name that IS known, just
+// not usable as a value (#710), says so and shows the wrapper to write.
+func (c *Checker) undefinedIdent(in, name string) error {
+	why := ""
+	if f := c.funcs[name]; f != nil {
+		why = funcValueObstacle(f)
+		if why == "" {
+			if in != "$globals" {
+				// the only other way a value-able function goes unresolved: the
+				// enclosing function declares the same name as a local later on
+				return fmt.Errorf("%s: %q is used before the local of the same name is declared; that local shadows the function %q in the whole function — rename it", in, name, name)
+			}
+			why = "a global initializer cannot name it directly" // not closure-converted
+		}
+		why = "is a function and " + why
+	} else if c.externs[name] != nil {
+		why = "is an extern function, not a value"
+	} else if isBuiltinName(name) {
+		why = "is a builtin, not a value"
+	}
+	if why == "" {
+		return fmt.Errorf("%s: undefined variable %q", in, name)
+	}
+	return fmt.Errorf("%s: %q %s; wrap it in a func literal: func(x) { return %s(x) }", in, name, why, name)
+}
+
 func (c *Checker) genExprInner(fn *FuncDecl, e Expr) (int, error) {
 	switch ex := e.(type) {
 	case *IntLit:
@@ -1767,7 +1813,7 @@ func (c *Checker) genExprInner(fn *FuncDecl, e Expr) (int, error) {
 		if s, ok := c.globalSlot[ex.Name]; ok { // a package global, in scope everywhere
 			return s, nil
 		}
-		return 0, fmt.Errorf("%s: undefined variable %q", fn.Name, ex.Name)
+		return 0, c.undefinedIdent(fn.Name, ex.Name)
 	case *Unary:
 		xs, err := c.genExpr(fn, ex.X)
 		if err != nil {
@@ -2300,6 +2346,13 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		c.addPair(argSlots[0], c.cBytes)
 		c.addPair(argSlots[1], c.cBytes)
 		return c.cBytes, nil
+	case "bytes_xor":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("bytes_xor: 2 args (data bytes, key bytes)")
+		}
+		c.addPair(argSlots[0], c.cBytes)
+		c.addPair(argSlots[1], c.cBytes)
+		return c.cBytes, nil
 	case "zlib_compress":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("zlib_compress: 2 args (data bytes, level int)")
@@ -2413,6 +2466,17 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		c.addPair(argSlots[2], c.cInt)
 		c.addPair(argSlots[3], c.cInt)
 		return c.cBytes, nil
+	case "argon2d", "argon2i", "argon2id":
+		if len(argSlots) != 6 {
+			return 0, fmt.Errorf("%s: 6 args (password, salt — bytes — iterations, memoryKiB, parallelism, outLen — int)", ex.Callee)
+		}
+		c.addPair(argSlots[0], c.cBytes)
+		c.addPair(argSlots[1], c.cBytes)
+		c.addPair(argSlots[2], c.cInt)
+		c.addPair(argSlots[3], c.cInt)
+		c.addPair(argSlots[4], c.cInt)
+		c.addPair(argSlots[5], c.cInt)
+		return c.cBytes, nil
 	case "append":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("append: 2 args")
@@ -2453,6 +2517,17 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("map_free: 1 arg (map)")
 		}
 		if _, _, err := c.mapKV(argSlots[0]); err != nil {
+			return 0, err
+		}
+		return c.cVoid, nil
+	case "chan_free":
+		// Hands a channel's memory back (#724). One arg, the channel; it must
+		// not be used — or shared with another goroutine — afterwards, exactly
+		// like free() for an FFI pointer. chanElem pins the arg to chan T.
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("chan_free: 1 arg (chan)")
+		}
+		if _, err := c.chanElem(argSlots[0]); err != nil {
 			return 0, err
 		}
 		return c.cVoid, nil
@@ -2533,6 +2608,12 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cString)
 		return c.cString, nil
+	case "json_valid":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("json_valid: 1 arg")
+		}
+		c.addPair(argSlots[0], c.cString)
+		return c.cBool, nil
 	case "contains", "has_prefix", "has_suffix":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("%s: 2 args", ex.Callee)
@@ -2614,6 +2695,14 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("f64_bits: 1 arg (float)")
 		}
 		c.addPair(argSlots[0], newSlot(c, KNum))
+		return c.cInt, nil
+	case "ushr":
+		// logical (zero-filling) right shift; >> is arithmetic
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("ushr: 2 args (int, int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
 		return c.cInt, nil
 	case "f64_from_bits":
 		// the inverse: int64 bit pattern -> double
@@ -3017,6 +3106,13 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("read_bytes: 1 arg (fd)")
 		}
 		c.addPair(argSlots[0], c.cInt)
+		return c.cBytes, nil
+	case "read_bytes_exact":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("read_bytes_exact: 2 args (fd, n int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
 		return c.cBytes, nil
 	case "input":
 		if len(argSlots) != 0 {

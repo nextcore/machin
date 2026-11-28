@@ -627,7 +627,11 @@ func scan_expr_captures(idx) {
     if k == K_SLICE { for _, e := range n.kids { scan_expr_captures(e) }  return }
     if k == K_MAKESLICE { scan_expr_captures(n.a)  if n.b >= 0 { scan_expr_captures(n.b) }  return }
     if k == K_STRUCT { for _, e := range n.kids { scan_expr_captures(e) }  return }
-    if k == K_FUNCLIT { g_lit_bail = 1  return }   // nested closures: still deferred
+    if k == K_FUNCLIT {
+        if n.s2 == "fnref" { return }   // a lowered function name (#710) captures nothing
+        g_lit_bail = 1                  // nested closures: still deferred
+        return
+    }
     // K_INT/K_FLOAT/K_STR/K_BOOL/K_NIL/K_MAKEMAP/K_MAKECHAN: no identifier refs
 }
 
@@ -688,6 +692,48 @@ func scan_stmt_captures(idx) {
     if k == K_SELECT { g_lit_bail = 1  return }   // select in a closure: still deferred
 }
 
+// lower_func_value rewrites the unresolved identifier node `idx` in place into
+// the func literal a bare function name stands for (#710): `double` becomes
+// `func(a){ return double(a) }` — port of the reference lifter's funcValue. The
+// scope test already happened: the caller found no local or global of that name.
+// Marked s2="fnref" so the capture scan treats it as the captureless leaf it is
+// (it must not trip the nested-closure bail when an instance is re-checked).
+func lower_func_value(idx) (ok) {
+    ok = 0
+    name := nodes[idx].s
+    root := func_root(name)
+    if root < 0 { return ok }
+    if nodes[root].b == 1 { return ok }   // variadic
+    arity := func_arity_of(root)
+    if arity > 1 { return ok }
+    prefix := "_a"
+    if has_prefix(name, prefix) { prefix = "_fa" }
+    params := []string{}
+    args := []int{}
+    i := 0
+    for i < len(nodes[root].names) {
+        p := prefix + str(i)
+        params = append(params, p)
+        args = append(args, emit(Node{kind: K_ID, s: p}))
+        i = i + 1
+    }
+    call := emit(Node{kind: K_CALL, s: name, kids: args})
+    st := -1
+    if arity == 0 {
+        st = emit(Node{kind: K_EXPRSTMT, a: call})
+    } else {
+        vals := []int{}
+        vals = append(vals, call)
+        st = emit(Node{kind: K_RETURN, kids: vals})
+    }
+    body := []int{}
+    body = append(body, st)
+    nodes[idx] = Node{kind: K_FUNCLIT, s2: "fnref", names: params, kids: body}
+    g_func_names = append(g_func_names, "$lambda_" + str(idx))
+    g_func_roots = append(g_func_roots, idx)
+    ok = 1
+}
+
 // gen_expr returns the slot for expression node `idx`, recording node->slot for the
 // active instance so codegen can query each expression's kind.
 func gen_expr(idx) (slot) {
@@ -709,6 +755,7 @@ func gen_expr_inner(idx) (slot) {
         if found == 1 { slot = s  return slot }
         gs, gfound := global_lookup(n.s)
         if gfound == 1 { slot = gs  return slot }
+        if lower_func_value(idx) == 1 { slot = gen_expr_inner(idx)  return slot }
         g_check_err = 1   // undefined variable
         slot = c_void
         return slot
@@ -921,6 +968,14 @@ func gen_builtin(callee, argslots) (handled, slot) {
     if callee == "str" { slot = c_string  return handled, slot }
     if callee == "json" { slot = c_string  return handled, slot }
     if callee == "close" { slot = c_void  return handled, slot }
+    // chan_free(ch): 1 arg pinned to chan T, returns void (#740). The runtime
+    // checks double-free and free-under-blocked-receiver; use-after-free is
+    // still the caller's contract.
+    if callee == "chan_free" {
+        if len(argslots) != 1 { g_check_err = 1  return handled, slot }
+        chan_elem(argslots[0])
+        return handled, slot
+    }
     // element / key inference
     if callee == "append" {
         if len(argslots) != 2 { g_check_err = 1  return handled, slot }
@@ -1077,7 +1132,7 @@ func bspec(name) (s) {
     if name == "byte_at" { s = "yi>i"  return s }
     if name == "bytes_sub" { s = "yii>y"  return s }
     if name == "bytes_index" { s = "yyi>i"  return s }
-    if name == "bytes_concat" { s = "yy>y"  return s }
+    if name == "bytes_concat" || name == "bytes_xor" { s = "yy>y"  return s }
     if name == "rand_bytes" { s = "i>y"  return s }
     // crypto
     if name == "sha256_bytes" || name == "sha1_bytes" || name == "x25519_pub" || name == "ed25519_pub" { s = "y>y"  return s }
@@ -1087,10 +1142,12 @@ func bspec(name) (s) {
     if name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" { s = "yyyy>y"  return s }
     if name == "hkdf_sha256" { s = "yyyi>y"  return s }
     if name == "pbkdf2_sha256" { s = "yyii>y"  return s }
+    if name == "argon2d" || name == "argon2i" || name == "argon2id" { s = "yyiiii>y"  return s }
     // strings
     if name == "http_body" || name == "to_upper" || name == "to_lower" || name == "trim" { s = "s>s"  return s }
     if name == "contains" || name == "has_prefix" || name == "has_suffix" || name == "regex_match" { s = "ss>b"  return s }
     if name == "index" { s = "ss>i"  return s }
+    if name == "json_valid" { s = "s>b"  return s }
     if name == "substr" { s = "sii>s"  return s }
     if name == "charat" { s = "si>s"  return s }
     if name == "replace" || name == "regex_replace" { s = "sss>s"  return s }
@@ -1101,6 +1158,7 @@ func bspec(name) (s) {
     if name == "float" { s = "n>f"  return s }
     if name == "f64_bits" { s = "n>i"  return s }
     if name == "f64_from_bits" { s = "n>f"  return s }
+    if name == "ushr" { s = "ii>i"  return s }
     if name == "sin" || name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "exp" || name == "log" || name == "log2" || name == "log10" || name == "sqrt" || name == "cbrt" || name == "floor" || name == "ceil" || name == "round" || name == "trunc" || name == "abs" { s = "n>f"  return s }
     if name == "pow" || name == "atan2" || name == "fmod" || name == "hypot" || name == "noise2" { s = "nn>f"  return s }
     if name == "pi" { s = ">f"  return s }
@@ -1129,6 +1187,7 @@ func bspec(name) (s) {
     if name == "udp_sendto" { s = "isiy>i"  return s }
     if name == "read" { s = "i>s"  return s }
     if name == "read_bytes" { s = "i>y"  return s }
+    if name == "read_bytes_exact" { s = "ii>y"  return s }
     if name == "input" || name == "read_key" || name == "read_stdin" { s = ">s"  return s }
     if name == "args" { s = ">S"  return s }
     if name == "env" { s = "s>s"  return s }

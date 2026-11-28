@@ -116,6 +116,21 @@ names, `imap_select(c, "INBOX")` → `(ok, exists)`, `imap_search(c, criteria)` 
 JSON seq numbers, `imap_fetch(c, seqset, items)` → raw FETCH text with literals
 inlined (low-level; parse the fetch grammar yourself), `imap_logout(c)`.
 
+## Calendars (`framework/caldav.src`)
+
+CalDAV (calendar sync — as opposed to booking links) is pure MFL over
+`http_request` + `framework/xml.src` (compose `xml.src` FIRST — caldav reads its
+node store). `p, home, ok := caldav_discover(url, user, pass)` does one Depth:0
+PROPFIND → principal + calendar-home-set as absolute URLs. `caldav_list(home,
+user, pass)` → JSON `[{href,displayname,calendar,addressbook,collection,etag,
+description}]`. `caldav_query(home, user, pass, start, end)` → REPORT
+calendar-query → one JSON object per VEVENT `[{href,etag,uid,summary,dtstart,
+dtend,ics}]` (start/end are iCal UTC `YYYYMMDDTHHMMSSZ`; the raw unfolded VEVENT
+block is in `ics`, `caldav_get` fetches the full object for VTIMEZONEs).
+`caldav_get`/`caldav_put`/`caldav_delete` handle objects; hrefs may be absolute
+URLs or server-absolute paths. Auth is HTTP Basic; `ok=0` on transport errors
+and non-2xx (207 Multi-Status counts).
+
 ## Crypto you'll reach for
 
 `sha256` / `hmac_sha256` (hex), `sha256_bytes` / `hmac_sha256_bytes` / `sha1_bytes`
@@ -155,10 +170,20 @@ detached server and returns: `system(args()[0] + " serve " + port + " >log 2>&1 
 
 ## Gotchas (hard-won)
 
+- **Channels are never freed automatically** — not by `close`, an arena, or a
+  goroutine returning (~160 bytes each; #740). In a long-running service that makes
+  a reply channel per request or iteration, call `chan_free(ch)` once nothing else
+  uses it (freeing after you received its final send is fine). Don't rely on its
+  checks: a double free can silently free a newer channel that reused the address,
+  a goroutine waiting on it in `select` is not detected, and any later use is a
+  use-after-free, even with `--safe`. Leave long-lived channels (pools, hubs) alone.
+
 - **Pool, don't share.** A single global connection in a concurrent server corrupts reads.
   Use the pool + acquire/release per request, releasing on **every** return path.
 - **Wire reads are NUL-binary** — the drivers use `read_bytes` (not `read`, which is a
   C string and truncates at a NUL) and binary-safe `base64_*_bytes` (for SCRAM).
+- **`parse` never fails** — garbage or a truncated body decodes to zero/partial values. Check
+  `json_valid(body)` first and answer 400 (syntax only; validate required fields yourself).
 - **`json_get` returns the raw token** — a string field comes back quoted (`"Ada"`).
   Prefer `parse(rows, []T{})`; strip quotes only when pulling one field.
 - **Parameterize** (`?` / `$1` / Mongo filter docs) for user input; `mysql_escape` for the
