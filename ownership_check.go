@@ -149,6 +149,9 @@ func analyzeFuncOwnership(fn *FuncDecl, c *Checker) (*LivenessInfo, []OwnershipD
 			// in global state, closures, or escaping heap containers
 			walkExprs(stmt, func(e Expr) {
 				if call, ok := e.(*Call); ok {
+					if call.Callee == "print" || call.Callee == "println" {
+						return
+					}
 					for _, arg := range call.Args {
 						if id, ok := arg.(*Ident); ok {
 							escaped[id.Name] = true
