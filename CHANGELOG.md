@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.150.0-1
+
+**Upstream Sync (v0.150.0) with Memory Safety & Tip-Rewind Engine.**
+- Synced upstream v0.150.0 (`sock_reset` builtin to abort a connected TCP socket, CI 5-minute budgets).
+- Retained Nextcore additions: `mfl_release` drop-on-last-use, `AnalyzeOwnership`, `DetectLoopAllocations`, `mfl_realloc_owned` tip-growth, and zero-copy slice views.
+
+## v0.150.0
+
+**`sock_reset`: end a TCP connection as a failure.** `close` ends it cleanly, so a
+relay had no way to pass a reset on: the peer could take a cut-off transfer as
+complete.
+
+Check before upgrading:
+
+- `sock_reset` is now a builtin name. A function of your own with this name no
+  longer compiles; rename it.
+- Linux only. On other platforms it returns `-1` and does nothing.
+
+Added (#802):
+
+- `sock_reset(fd)` aborts a connected TCP socket, also while another goroutine is
+  blocked reading it. It refuses UDP, listening and unconnected sockets.
+
+Also in this release:
+
+- Promoting a value to a global now accepts channels and function values inside
+  it, and promoting a map no longer leaves per-entry garbage behind (#787).
+- CI: pull request, `main` and release checks run in under 5 minutes; the Go
+  coverage floor runs daily, and a failed daily run blocks releases (#801).
+
 ## v0.149.0-1
 
 **Upstream Sync (v0.149.0) with Memory Safety & Tip-Rewind Engine.**
