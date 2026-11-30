@@ -278,6 +278,23 @@ func main() {
 EOF
 run "$T/h13.src"
 
+# chan_free builtin (#740): void call -> mfl_chan_free emit parity, incl. a
+# channel freed with a message still queued (the drain path).
+cat > "$T/h13b.src" <<'EOF'
+func feed(ch) { ch <- 7  close(ch) }
+func main() {
+    c := make(chan int)
+    go feed(c)
+    x := <-c
+    chan_free(c)
+    s := make(chan string)
+    s <- "queued"
+    chan_free(s)
+    println(x)
+}
+EOF
+run "$T/h13b.src"
+
 # h14 — sqlite_errmsg builtin: signature + mfl_sqlite_errmsg emit parity (#672).
 cat > "$T/h14.src" <<'EOF'
 func main() {
@@ -518,6 +535,54 @@ func main() {
 }
 EOF
 run "$T/h26.src"
+
+# h27 — #783: globals holding slices/maps/structs-with-slices promote through
+# typed mfl_pcopy_vN deep copiers (not the JSON round-trip): nested struct
+# fields, map values, and [][]T all emit copier functions identically.
+cat > "$T/h27.src" <<'EOF'
+type Item struct { tag string  vals []int }
+var gscores = make(map[string]int)
+var gitems = []Item{}
+var gnested = [][]int{}
+func writer(done) {
+    m := make(map[string]int)
+    m["a"] = 1
+    m["b"] = 2
+    gscores = m
+    items := []Item{}
+    items = append(items, Item{tag: "t" + "1", vals: []int{7, 8}})
+    gitems = items
+    gnested = [][]int{[]int{1, 2}, []int{3}}
+    done <- 1
+}
+func main() {
+    done := make(chan int)
+    go writer(done)
+    <-done
+    sleep(30)
+    println(str(gscores["a"]) + " " + str(len(gitems)) + " " + gitems[0].tag + " " + str(gitems[0].vals[1]) + " " + str(gnested[1][0]))
+}
+EOF
+run "$T/h27.src"
+
+# h28 — sock_read / sock_shutdown / dial_timeout: two multi-return builtins and a
+# plain one must emit identically in both compilers.
+cat > "$T/h28.src" <<'EOF'
+func main() {
+    fd, why := dial_timeout("127.0.0.1", 1, 200)
+    println(fd, why)
+    if fd >= 0 {
+        data, e := sock_read(fd)
+        println(len(data), e)
+        r := sock_shutdown(fd, "write")
+        println(r + sock_shutdown(fd, "both"))
+        _, again := sock_read(fd)
+        println(again)
+        close(fd)
+    }
+}
+EOF
+run "$T/h28.src"
 
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.

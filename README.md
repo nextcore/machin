@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/logo.png" width="140" alt="machin"></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.146.3--2-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.149.0--1-blue" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/go-1.22-00ADD8" alt="Go">
   <img src="https://img.shields.io/badge/backend-C%20%E2%86%92%20native-orange" alt="Native">
@@ -149,7 +149,7 @@ bin/machin guide  --text                 # print the full feature catalog for ag
 - **Web:** [`machweb`](framework/) HTTP framework (router, cookies, SSO, SSE streaming, file uploads, proxy hardening) + reactive wasm frontend
 - **CLI:** [`flags.src`](framework/flags.src) — a composable flag parser (short/long flags, bools, `=`/space values)
 - **Crypto:** SHA-256, HMAC, HKDF, Ed25519, X25519, AES-GCM/CBC — binary and text paths
-- **Compression:** `zlib_compress` / `zlib_decompress` over raw `bytes`
+- **Compression:** `zlib_compress` / `zlib_decompress` over raw `bytes`; raw `deflate_*` (zip method 8) + `crc32` for zip-based formats
 - **C FFI:** `extern` blocks, by-value structs, opaque handles — real raylib 3D games
 
 Full surface and grammar: [`SPEC.md`](SPEC.md). Runnable programs: [`examples/`](examples/).

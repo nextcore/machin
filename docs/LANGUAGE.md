@@ -489,7 +489,9 @@ first := users[0]                                // value copy
 | `int(n)`                    | convert a numeric value to `int` (truncates) |
 | `parse_int(s)` / `parse_float(s)` | parse a `string` to `int` / `float`      |
 | `f64_bits(f)` / `f64_from_bits(i)` | reinterpret a `float`'s IEEE-754 bits as an `int` and back (for byte serialization) |
-| `ushr(x, n)`                | logical (zero-filling) right shift; `>>` is arithmetic. A count outside 0..63 gives 0 |
+| `ult(a, b)`, `udiv(a, b)`, `urem(a, b)` | unsigned `<`, `/`, `%`; a zero divisor behaves as for `/` (`--safe` panics) |
+| `umulh(a, b)`               | high 64 bits of the unsigned 128-bit product |
+| `ushr(x, n)`                | logical (zero-filling) right shift; `>>` is arithmetic. A count outside 0..63 gives 0. For `<<` and `>>` such a count (negative included) gives 0 and the sign fill |
 | `url_encode(s)`             | percent-encode a string for URLs (RFC 3986: keeps `A-Za-z0-9-._~`, encodes everything else, space → `%20`) |
 | `url_decode(s)`             | percent-decode a URL component (lenient: `+` → space, malformed `%XX` passes through unchanged) |
 | `base64_encode(s)`          | base64-encode a string → standard padded output (`A-Za-z0-9+/=`) |
@@ -507,6 +509,9 @@ first := users[0]                                // value copy
 | `listen_on(host, port)` | bind a listening TCP socket to a **specific** address → fd (`-1` on error). `listen` hardcodes `INADDR_ANY`, so a server told to serve `127.0.0.1` is still reachable from the whole network; use this wherever the bind address is a security boundary. `""`/`"0.0.0.0"` = every interface |
 | `accept(fd)`                | accept a connection, return its socket fd    |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
+| `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
+| `sock_read(fd)`             | one read → `(data, "")`, or empty data with `"eof"`, `"timeout"`, `"reset"` or `"error"` (on Windows `"timeout"` can also mean a dropped connection). Multi-assign only. In a long-lived goroutine wrap each read in `arena { }` |
+| `sock_shutdown(fd, how)`    | shut down `"read"`, `"write"` or `"both"` → `0` ok, `-1` error. On Linux, shutting down reading wakes a blocked read; on Windows `"read"` did not |
 | `peer_addr(fd)`             | the remote address of a connected socket `fd` |
 | `socket_timeout(fd, ms)`    | set a read/write timeout (milliseconds) on socket `fd` |
 | `udp_socket(port)`          | bind a UDP socket (`0` = an ephemeral port) → fd (`-1` on failure) |
@@ -544,13 +549,17 @@ first := users[0]                                // value copy
 | `read_bytes_exact(fd, n)`   | exactly `n` bytes; empty on EOF/error/timeout |
 | `zlib_compress(b, level)`   | zlib-compress raw `bytes` (`level` 0–9, −1 for default 6) → `bytes`; links `-lz` only when used |
 | `zlib_decompress(b)`        | zlib-decompress a raw zlib stream → `bytes`; empty on an invalid stream |
+| `deflate_compress(b, level)` | raw-deflate compress (zip method 8 — no zlib header/Adler) → `bytes`; the payload a zip entry stores |
+| `deflate_decompress(b, max)` | raw-deflate decompress (zip/xlsx/ods/docx entries) → `bytes`, hard-bounded to `max` output bytes — pass the uncompressed size from the zip directory; empty on error or if the stream expands past the bound |
+| `crc32(b)`                  | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` → `int` in 0–4294967295 |
 | `bytes_index(b, needle, from)` | find `needle` in `b` at/after index `from`, NUL-safe (`-1` if absent); for binary protocols / multipart boundaries |
 | `alloc(n)` / `free(p)`      | allocate/free `n` zeroed raw bytes on the heap → pointer (an `int`); for building C buffers/structs to pass over FFI |
 | `poke_f32(p, off, v)` / `poke_f64(p, off, v)` / `peek_f32(p, off)` / `peek_f64(p, off)` | write/read a 4-byte / 8-byte float at byte offset `off` from pointer `p` |
 | `poke_i8`/`poke_i16`/`poke_i32`/`poke_i64`/`poke_u8`/`poke_u16`/`poke_u32`/`poke_u64` and `peek_i8`/`peek_i16`/`peek_i32`/`peek_i64`/`peek_u8`/`peek_u16`/`peek_u32`/`peek_u64` `(p, off[, v])` | write/read a signed or unsigned int of the named width at byte offset `off` (`i` sign-extends on read, `u` zero-extends) |
 | `poke_ptr(p, off, v)` / `peek_ptr(p, off)` | write/read a pointer-sized value at byte offset `off` from pointer `p` |
 | `ptr_str(p)`                | read a NUL-terminated C string at pointer `p` → `string` |
-| `raw_mode(on)`              | toggle terminal raw mode (`1` enable, `0` restore) for uncooked keyboard input |
+| `ptr_bytes(p, n)`           | copy `n` bytes of raw memory at `p` → `bytes`, NULs included (`flush()` before `write_bytes` if earlier `print` output must come first) |
+| `raw_mode(on)`              | toggle terminal raw mode (`1` enable, `2` also signal keys off, `0` restore) for uncooked keyboard input; restored on exit and on SIGINT/SIGTERM/SIGHUP/SIGQUIT |
 | `read_key()`                | read one keypress from stdin (requires `raw_mode(1)`) |
 | `noise2(x, y)` / `noise3(x, y, z)` | 2D/3D Perlin noise, returns `float` in `[-1, 1]` |
 | `sin(x)` / `cos(x)` / `tan(x)` / `asin(x)` / `acos(x)` / `atan(x)` / `exp(x)` / `log(x)` / `log2(x)` / `log10(x)` / `sqrt(x)` / `cbrt(x)` / `floor(x)` / `ceil(x)` / `round(x)` / `trunc(x)` / `abs(x)` | native single-argument math builtins — numeric in, `float` out (backed by libm; `-lm` linked only when one is used) |
@@ -765,9 +774,14 @@ reference to it. Two misuse cases are partly checked (#740): a double
 `chan_free` panics, **unless** a later `make(chan)` reused the freed address, in
 which case it silently frees that new channel; and freeing while a goroutine is
 blocked in a plain receive panics, but one waiting in `select` is not detected.
-Everything else is unchecked, with or without `--safe`: any
+Everything else is unchecked in a normal build: any
 send/recv/close/select on the channel *after* the free returns is a
-use-after-free, exactly like `free()` on a raw pointer. Freeing after you
+use-after-free, exactly like `free()` on a raw pointer. A `--safe` build closes
+these gaps: it keeps the freed channel's header (so `chan_free` there leaks about
+150 bytes per call, queued messages are still reclaimed) and panics on any later
+send/recv/close/select or second `chan_free`, including in a goroutine that was
+waiting in `select` when the free happened (if the program is still running when
+it next polls). Freeing after you
 have received a goroutine's final send is fine. It fits a channel created
 and consumed inside one iteration of a long-running loop:
 

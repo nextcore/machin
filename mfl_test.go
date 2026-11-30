@@ -827,19 +827,129 @@ func TestGlobalPromoteBytesField(t *testing.T) {
 	}
 }
 
-// A global whose type needs JSON promotion but has no serializer (a slice of
-// channels) is rejected at compile time — the same boundary channels enforce.
-func TestGlobalPromoteRejectsUnserializable(t *testing.T) {
-	prog, err := ParseProgram([]string{
-		normalize(`var chs = make([]chan int, 0)`),
-		normalize(`func main() { c := make(chan int)  chs = append(chs, c)  println(len(chs)) }`),
-	})
-	if err != nil {
-		t.Fatalf("parse: %v", err)
+// #783: a slice (or struct holding one) assigned to a package global from
+// inside an arena { } block is deep-copied into the main arena by a typed
+// copier — not JSON round-tripped. The copy must carry strings and nested
+// slice backings too, or the global dangles once the block's arena is freed.
+func TestGlobalPromoteArenaSlice(t *testing.T) {
+	out := buildRunProg(t,
+		`type Item struct { tag string  n int  vals []int }`,
+		`var gxs = []int{}`,
+		`var gitems = []Item{}`,
+		`var gnested = [][]string{}`,
+		`var gm = make(map[string]int)`,
+		`var gmi = make(map[int]string)`,
+		`var gmv = make(map[string][]int)`,
+		`var gbs = []bytes{}`,
+		`func main() {
+			arena {
+				xs := []int{}
+				i := 0
+				while i < 500 { xs = append(xs, i)  i = i + 1 }
+				gxs = xs
+				items := []Item{}
+				j := 0
+				while j < 20 {
+					items = append(items, Item{tag: "t" + str(j), n: j, vals: []int{j, j * 2}})
+					j = j + 1
+				}
+				gitems = items
+				gnested = [][]string{[]string{"a" + "1"}, []string{"b" + "2", "c" + "3"}}
+				m := make(map[string]int)
+				m["a"] = 1
+				m["b"] = 2
+				gm = m
+				mi := make(map[int]string)
+				mi[7] = "s" + "e"
+				gmi = mi
+				mv := make(map[string][]int)
+				mv["k"] = []int{4, 5}
+				gmv = mv
+				gbs = []bytes{bytes("x" + "y"), bytes("z")}
+			}
+			junk := ""
+			k := 0
+			while k < 400 {
+				junk = junk + "reclaim-padding-" + str(k)
+				k = k + 1
+			}
+			if len(junk) < 0 { println(junk) }
+			println(len(gxs), gxs[499])
+			println(len(gitems), gitems[19].tag, gitems[19].vals[1], gitems[19].n)
+			println(gnested[1][0] + gnested[1][1])
+			println(str(gm["a"] + gm["b"]))
+			println(gmi[7])
+			println(str(gmv["k"][0] + gmv["k"][1]))
+			println(bytes_str(gbs[0]) + bytes_str(gbs[1]))
+		}`)
+	want := "500 499\n20 t19 38 19\nb2c3\n3\nse\n9\nxyz\n"
+	if out != want {
+		t.Fatalf("global arena slice promote: got %q, want %q", out, want)
 	}
-	_, err = RunCaptured(prog)
-	if err == nil || !strings.Contains(err.Error(), "cannot serialize") {
-		t.Fatalf("expected serialize error, got %v", err)
+}
+
+// Channels and func values carry no arena payload — a chan is a malloc'd
+// handle (mfl_make_chan) and a closure env is heap-allocated — so composites
+// containing them promote by carrying the handle through, where copy()
+// refuses the same types outright.
+func TestGlobalPromoteChanAndFunc(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		decls []string
+		want  string
+	}{
+		{"slice-of-chan", []string{
+			`var chs = make([]chan int, 0)`,
+			`func main() { c := make(chan int)  chs = append(chs, c)  println(len(chs)) }`,
+		}, "1\n"},
+		{"map-of-chan", []string{
+			`var gm = make(map[string]chan int)`,
+			`func main() { m := make(map[string]chan int)  c := make(chan int)  m["k"] = c  gm = m  println(len(gm)) }`,
+		}, "1\n"},
+		{"func-field", []string{
+			`type W struct { f func  xs []int }`,
+			`var gw = W{xs: []int{}}`,
+			`func main() { gw = W{xs: []int{1}}  println(len(gw.xs)) }`,
+		}, "1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := buildRunProg(t, tc.decls...)
+			if out != tc.want {
+				t.Fatalf("got %q, want %q", out, tc.want)
+			}
+		})
+	}
+}
+
+// A []chan global stored from a goroutine: the slice backing is rebuilt in
+// the main arena while the channel handles — malloc'd, not arena — pass
+// through and stay valid after the goroutine's arena is reclaimed.
+func TestGlobalPromoteChanSliceFromGoroutine(t *testing.T) {
+	out := buildRunProg(t,
+		`var gchs = make([]chan int, 0)`,
+		`func writer(done) { gchs = append(gchs, done)  done <- 1  done <- 2 }`,
+		`func main() { done := make(chan int)  go writer(done)  <-done  sleep(30)  v := <-gchs[0]  println(str(v) + " " + str(len(gchs))) }`)
+	want := "2 1\n"
+	if out != want {
+		t.Fatalf("global chan-slice promote: got %q, want %q", out, want)
+	}
+}
+
+// The copier has no representation for a type outside the builtin/struct
+// universe — promoteCopier reports it rather than emitting a bad copy.
+func TestPromoteCopierRejectsUnknownType(t *testing.T) {
+	prog := &Program{
+		Funcs: []*FuncDecl{
+			{Name: "main", Params: []string{}, Returns: []string{}, Body: []Stmt{}},
+		},
+	}
+	c, err := Check(prog)
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	g := &cgen{c: c, pcopyMemo: map[string]string{}}
+	if _, err := g.promoteCopier("nosuchtype"); err == nil {
+		t.Fatal("expected promoteCopier to reject an unknown type")
 	}
 }
 
@@ -1971,7 +2081,7 @@ func TestBase64(t *testing.T) {
 // POSIX regex builtins: match, find, capture groups, and replace-all.
 func TestRegex(t *testing.T) {
 	main := `func main() {
-	ok := "false"  if regex_match("a@b.co", "^[a-z]+@[a-z]+\.[a-z]+$") { ok = "true" }
+	ok := "false"  if regex_match("a@b.co", "^[a-z]+@[a-z]+\\.[a-z]+$") { ok = "true" }
 	g := regex_groups("2026-06-22", "([0-9]+)-([0-9]+)-([0-9]+)")
 	gs := ""  if len(g) == 4 { gs = g[1] + "/" + g[2] + "/" + g[3] }
 	println(ok + "|" + regex_find("id 4821 x", "[0-9]+") + "|" + gs + "|" + regex_replace("5-9", "[0-9]+", "#"))

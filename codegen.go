@@ -41,7 +41,7 @@ func CompileToCTarget(p *Program, safe bool, target string) (string, []string, e
 		}
 	}
 	_, liveMap := AnalyzeOwnership(p, c)
-	g := &cgen{c: c, safe: safe, target: target, probeVars: debugProbeVars, cover: coverFuncs, covIdx: map[string]int{}, covStmt: map[Stmt]int{}, jsonMemo: map[string]string{}, parseMemo: map[string]string{}, sortMemo: map[string]string{}, copyMemo: map[string]string{}, chanJSONMemo: map[string][2]string{}, liveness: liveMap}
+	g := &cgen{c: c, safe: safe, target: target, probeVars: debugProbeVars, cover: coverFuncs, covIdx: map[string]int{}, covStmt: map[Stmt]int{}, jsonMemo: map[string]string{}, parseMemo: map[string]string{}, sortMemo: map[string]string{}, copyMemo: map[string]string{}, pcopyMemo: map[string]string{}, chanJSONMemo: map[string][2]string{}, liveness: liveMap}
 	src, err := g.program(p)
 	if err != nil {
 		return "", nil, err
@@ -187,6 +187,8 @@ type cgen struct {
 	copyProtos   strings.Builder   // ...and their prototypes, for recursive types
 	copyMemo     map[string]string // type string -> deep-copy function name
 	copyID       int
+	pcopyMemo    map[string]string // type string -> arena-promoting copier name (#783)
+	pcopyID      int
 	jsonMemo     map[string]string    // type string -> serializer function name
 	parseMemo    map[string]string    // type string -> parser function name
 	chanJSONMemo map[string][2]string // type string -> {serWrapper, desWrapper}
@@ -261,7 +263,7 @@ func (g *cgen) library() bool { return g.target == targetAndroidLib }
 // wasm covers both wasm targets: headerless externs are imports in either.
 func (g *cgen) wasm() bool         { return g.target == targetWasm || g.freestanding() }
 func (g *cgen) freestanding() bool { return g.target == targetWasmFreestanding }
-func (g *cgen) windows() bool { return g.target == targetWindows }
+func (g *cgen) windows() bool      { return g.target == targetWindows }
 
 const cRuntime = `#define _GNU_SOURCE
 #ifdef _WIN32
@@ -579,6 +581,8 @@ static mfl_slice mfl_subslice(mfl_slice s, int64_t lo, int64_t hi, int64_t es) {
 }
 static int64_t mfl_idiv(int64_t a, int64_t b) { if (b == 0) mfl_panic("integer divide by zero"); return a / b; }
 static int64_t mfl_imod(int64_t a, int64_t b) { if (b == 0) mfl_panic("integer modulo by zero"); return a % b; }
+static int64_t mfl_udiv_chk(int64_t a, int64_t b) { if (b == 0) mfl_panic("integer divide by zero"); return (int64_t)((uint64_t)a / (uint64_t)b); }
+static int64_t mfl_urem_chk(int64_t a, int64_t b) { if (b == 0) mfl_panic("integer modulo by zero"); return (int64_t)((uint64_t)a % (uint64_t)b); }
 static int64_t mfl_iadd(int64_t a, int64_t b) { int64_t r; if (__builtin_add_overflow(a, b, &r)) mfl_panic("integer overflow (+)"); return r; }
 static int64_t mfl_isub(int64_t a, int64_t b) { int64_t r; if (__builtin_sub_overflow(a, b, &r)) mfl_panic("integer overflow (-)"); return r; }
 static int64_t mfl_imul(int64_t a, int64_t b) { int64_t r; if (__builtin_mul_overflow(a, b, &r)) mfl_panic("integer overflow (*)"); return r; }
@@ -767,6 +771,7 @@ typedef struct mfl_cnode { struct mfl_cnode* next; void* data; uint64_t sender; 
 typedef struct {
     pthread_mutex_t mu; pthread_cond_t cnd;
     mfl_cnode *head, *tail; int64_t es; int closed;
+    int dead;                            /* --safe: freed by chan_free; every op panics */
     int nstr; int* stroff;
     char* (*ser)(const void*);          /* json mode: element -> arena JSON */
     void (*des)(const char*, void*);    /* json mode: JSON -> *out (arena) */
@@ -823,7 +828,7 @@ static int mfl_chreg_del(mfl_chan* c) {
 static mfl_chan* mfl_make_chan(int64_t es, char* (*ser)(const void*), void (*des)(const char*, void*), int nstr, ...) {
     mfl_chan* c = malloc(sizeof(mfl_chan));
     pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cnd, NULL);
-    c->head = c->tail = NULL; c->es = es; c->closed = 0; c->waiters = 0;
+    c->head = c->tail = NULL; c->es = es; c->closed = 0; c->dead = 0; c->waiters = 0;
     c->ser = ser; c->des = des;
     c->id = __atomic_fetch_add(&mfl_chan_id_ctr, 1, __ATOMIC_RELAXED);
     c->nstr = nstr; c->stroff = NULL;
@@ -898,9 +903,15 @@ static void mfl_rr_enter(void); static void mfl_rr_mark(void); static void mfl_r
    observable, ordered channel op -- it takes a turn so replay reproduces its
    position relative to receivers (a recv after close gets "not ok"). */
 static void mfl_dl_note(void); /* deadlock detector: a channel send/close is progress (defined below) */
+/* under --safe a freed channel's header stays allocated and marked dead, so a
+   later op panics here. Called with c->mu held; unlocks before panicking. */
+static void mfl_chan_check_live(mfl_chan* c, const char* msg) {
+    if (c->dead) { pthread_mutex_unlock(&c->mu); mfl_panic(msg); }
+}
 static void mfl_chan_close(mfl_chan* c) {
     mfl_rr_enter();
     pthread_mutex_lock(&c->mu);
+    mfl_chan_check_live(c, "close on a channel freed by chan_free");
     c->closed = 1;
     pthread_cond_broadcast(&c->cnd);
     mfl_rr_mark();
@@ -932,7 +943,7 @@ static void mfl_chan_close(mfl_chan* c) {
    returns (the pointer is gone — only a GC or escape proof could catch that),
    and freeing while another goroutine merely HOLDS the channel without being
    blocked at that instant. */
-static void mfl_chan_free(mfl_chan* c) {
+static void mfl_chan_release(mfl_chan* c, int quarantine) {
     if (!c) return;
     pthread_mutex_lock(&mfl_chreg_mu);
     if (!mfl_chreg_del(c)) {
@@ -962,12 +973,21 @@ static void mfl_chan_free(mfl_chan* c) {
         free(n->data); free(n); n = nx;
     }
     c->head = c->tail = NULL;
+    if (quarantine) {
+        /* --safe: keep the header (never destroyed or reused), so a stale
+           double free, a later op, or a select still polling it panics */
+        c->dead = 1;
+        pthread_mutex_unlock(&c->mu);
+        return;
+    }
     pthread_mutex_unlock(&c->mu);
     pthread_mutex_destroy(&c->mu);
     pthread_cond_destroy(&c->cnd);
     free(c->stroff);
     free(c);
 }
+static void mfl_chan_free(mfl_chan* c) { mfl_chan_release(c, 0); }
+static void mfl_chan_free_chk(mfl_chan* c) { mfl_chan_release(c, 1); }
 /* ---- record/replay (Phase 0 spike) ------------------------------------------
    SOUND because the program is proved data-race-free: the only inter-goroutine
    nondeterminism is the ORDER channel operations complete. We record that order
@@ -1540,6 +1560,7 @@ static void mfl_chan_send(mfl_chan* c, const void* v) {
     }
     n->next = NULL;
     pthread_mutex_lock(&c->mu);
+    mfl_chan_check_live(c, "send on a channel freed by chan_free");
     if (c->tail) c->tail->next = n; else c->head = n;
     c->tail = n;
     pthread_cond_signal(&c->cnd);
@@ -1580,6 +1601,7 @@ static int mfl_chan_recv2(mfl_chan* c, void* out) {
 #define MFL_BROKEN() 0
 #endif
     pthread_mutex_lock(&c->mu);
+    mfl_chan_check_live(c, "receive on a channel freed by chan_free");
     if (!c->closed && (!c->head || mfl_chan_head_mine(c))) {
         /* empty, or the head node is this goroutine's own send — either way
            there is nothing THIS goroutine may receive; park. A dequeue by
@@ -1619,6 +1641,7 @@ static void mfl_chan_recv(mfl_chan* c, void* out) {
    (*ok = 0, out zeroed). Returns 0 if not ready (open and empty). */
 static int mfl_chan_tryrecv2(mfl_chan* c, void* out, int* ok) {
     pthread_mutex_lock(&c->mu);
+    mfl_chan_check_live(c, "receive on a channel freed by chan_free");
     mfl_cnode* n = c->head;
     /* a select recv is not ready while the head node is this goroutine's own
        send (#673) — same rule as the blocking recv, or select would deliver
@@ -1777,6 +1800,44 @@ static void mfl_sb_puts(mfl_sb* sb, const char* s) {
 static char* mfl_sb_done(mfl_sb* sb) { char* r = mfl_alloc(sb->len + 1); memcpy(r, sb->buf, sb->len + 1); free(sb->buf); return r; }
 static char* mfl_str_i(int64_t v) { char* b = mfl_alloc(24); snprintf(b, 24, "%lld", (long long)v); return b; }
 static char* mfl_str_d(double v)  { char* b = mfl_alloc(32); snprintf(b, 32, "%g", v); return b; }
+/* The usual float in data is a short decimal. If v is exactly r / 10^k with
+   k <= 9 and |r| < 1e15, that decimal has at most 15 significant digits, so "%.15g" prints
+   it (a decimal of <= DBL_DIG digits survives the trip through a double): write
+   it directly. 1e-4 <= |v| < 1e15 is where %g uses no exponent. Anything else
+   (including 0, -0, inf and nan) returns 0 and takes the general path. */
+static int mfl_json_short(char* b, double v) {
+    if (!(v >= 1e-4 || v <= -1e-4)) return 0;
+    double p = 1.0;
+    uint64_t ip = 1;
+    for (int k = 0; k <= 9; k++, p *= 10.0, ip *= 10) { /* past 9 places is rare: not worth more tries */
+        double s = v * p;
+        if (!(s > -1e15 && s < 1e15)) return 0;
+        int64_t r = (int64_t)(s < 0 ? s - 0.5 : s + 0.5);
+        if (r <= -1000000000000000LL || r >= 1000000000000000LL || (double)r / p != v) continue;
+        uint64_t a = r < 0 ? (uint64_t)-r : (uint64_t)r, whole = a / ip, frac = a % ip;
+        char rev[24]; int n = 0, j = 0, digits = k;
+        if (r < 0) b[j++] = '-';
+        do { rev[n++] = (char)('0' + whole % 10); whole /= 10; } while (whole);
+        while (n) b[j++] = rev[--n];
+        while (digits > 0 && frac % 10 == 0) { frac /= 10; digits--; }
+        if (digits) {
+            b[j++] = '.';
+            for (int i = digits - 1; i >= 0; i--) { b[j + i] = (char)('0' + frac % 10); frac /= 10; }
+            j += digits;
+        }
+        b[j] = 0;
+        return 1;
+    }
+    return 0;
+}
+/* a float in JSON is data and must read back exactly (#774): the fewest
+   significant digits, up to 17, that parse to the same double. str() keeps %g. */
+static char* mfl_json_d(double v) {
+    char* b = mfl_alloc(32);
+    if (mfl_json_short(b, v)) return b;
+    for (int p = 15; p <= 17; p++) { snprintf(b, 32, "%.*g", p, v); if (strtod(b, NULL) == v) break; }
+    return b;
+}
 /* reinterpret a double's IEEE-754 bits as an int64 and back — the byte-level access
    needed to (de)serialize 64-bit floats (e.g. BSON doubles). */
 static int64_t mfl_f64_bits(double d) { int64_t i; memcpy(&i, &d, 8); return i; }
@@ -1784,6 +1845,17 @@ static double mfl_f64_from_bits(int64_t i) { double d; memcpy(&d, &i, 8); return
 /* logical right shift. Defined for every count: outside 0..63 (negative included,
    by the unsigned compare) all bits are shifted out. */
 static inline int64_t mfl_ushr(int64_t x, int64_t n) { return (uint64_t)n < 64 ? (int64_t)((uint64_t)x >> n) : 0; }
+/* the << and >> operators, defined for every count like ushr (#754): the bare C
+   operators are undefined for counts outside 0..63. << yields 0, >> sign-fills. */
+static inline int64_t mfl_shl(int64_t x, int64_t n) { return (uint64_t)n < 64 ? (int64_t)((uint64_t)x << n) : 0; }
+static inline int64_t mfl_shr(int64_t x, int64_t n) { return x >> ((uint64_t)n < 64 ? n : 63); }
+/* unsigned views of int (#758). udiv/urem by zero behave as / and % do; --safe
+   uses the checked forms. umulh is built from 32-bit halves: no __int128, which
+   32-bit targets lack. */
+static inline int64_t mfl_ult(int64_t a, int64_t b) { return (uint64_t)a < (uint64_t)b; }
+static inline int64_t mfl_udiv(int64_t a, int64_t b) { return (int64_t)((uint64_t)a / (uint64_t)b); }
+static inline int64_t mfl_urem(int64_t a, int64_t b) { return (int64_t)((uint64_t)a % (uint64_t)b); }
+static inline int64_t mfl_umulh(int64_t a, int64_t b) { uint64_t al = (uint32_t)a, ah = (uint64_t)a >> 32, bl = (uint32_t)b, bh = (uint64_t)b >> 32, mid = ah * bl + ((al * bl) >> 32), low = al * bh + (uint32_t)mid; return (int64_t)(ah * bh + (mid >> 32) + (low >> 32)); }
 static char* mfl_str_b(int64_t v) { return v ? "true" : "false"; }
 static char* mfl_dup(const char* s) {
     if (!s || !*s) return ""; /* Goose optimization: literal constant for empty string */
@@ -4218,6 +4290,13 @@ static mfl_bytes mfl_bytes_unhex(const char* s) {   /* skips non-hex chars (spac
     return b;
 }
 static int64_t mfl_byte_at(mfl_bytes b, int64_t i) { return (i < 0 || i >= b.len) ? -1 : (int64_t)b.data[i]; }
+/* copy n bytes of raw memory, NULs included (#759). A null pointer or n <= 0 is empty. */
+static mfl_bytes mfl_ptr_bytes(int64_t p, int64_t n) {
+    if (!p || n < 0) n = 0;
+    mfl_bytes r; r.len = n; r.data = (uint8_t*)mfl_alloc(n ? n : 1);
+    if (n) memcpy(r.data, (const void*)(intptr_t)p, (size_t)n);
+    return r;
+}
 static mfl_bytes mfl_bytes_sub(mfl_bytes b, int64_t start, int64_t end) {
     if (start < 0) start = 0;
     if (end > b.len) end = b.len;
@@ -4441,7 +4520,9 @@ static int mfl_js_null(const char** p) {
 }
 static int64_t mfl_js_int(const char** p) { if (mfl_js_null(p)) return 0; char* e; long long v = strtoll(*p, &e, 10); *p = e; return v; }
 static double mfl_js_float(const char** p) { if (mfl_js_null(p)) return 0; char* e; double v = strtod(*p, &e); *p = e; return v; }
-static int mfl_js_bool(const char** p) { if (mfl_js_null(p)) return 0; if (**p=='t') { *p += 4; return 1; } if (**p=='f') { *p += 5; return 0; } return 0; }
+/* a cut-off literal must not carry the cursor past the terminator (#790) */
+static void mfl_js_advance(const char** p, int n) { while (n-- > 0 && **p) (*p)++; }
+static int mfl_js_bool(const char** p) { if (mfl_js_null(p)) return 0; if (**p=='t') { mfl_js_advance(p, 4); return 1; } if (**p=='f') { mfl_js_advance(p, 5); return 0; } return 0; }
 /* mfl_hex4: the 4 hex digits at p as an int, or -1 if any of them aren't hex
    (a malformed \u escape -- the caller falls back to treating it literally). */
 static int mfl_hex4(const char* p) {
@@ -4481,6 +4562,7 @@ static char* mfl_js_str(const char** p) {
         char c = **p;
         if (c == '\\') {
             (*p)++; char e = **p;
+            if (!e) break; /* input cut off after the backslash (#790) */
             if (e == 'u') {
                 int cp = mfl_hex4(*p + 1);
                 if (cp < 0) { out[j++] = 'u'; (*p)++; }
@@ -4507,12 +4589,33 @@ static char* mfl_js_str(const char** p) {
     if (**p == '"') (*p)++;
     out[j] = 0; return out;
 }
+/* move past a string exactly as mfl_js_str would, without building it */
+static void mfl_js_skipstr(const char** p) {
+    if (mfl_js_null(p)) return;
+    if (**p != '"') return;
+    const char* s = *p + 1;
+    while (*s && *s != '"') s += (*s == '\\' && s[1]) ? 2 : 1;
+    if (*s == '"') s++;
+    *p = s;
+}
+/* a struct field's key, only ever compared: a short one with no escape lands in
+   the caller's buffer, anything else goes through the decoder (#793) */
+static const char* mfl_js_key(const char** p, char* buf, size_t cap) {
+    if (mfl_js_null(p)) return "";
+    if (**p != '"') return "";
+    const char* s = *p + 1; size_t n = 0;
+    while (n < cap - 1 && s[n] && s[n] != '"' && s[n] != '\\') n++;
+    if (s[n] && s[n] != '"') return mfl_js_str(p);
+    memcpy(buf, s, n); buf[n] = 0;
+    *p = s + n + (s[n] == '"');
+    return buf;
+}
 static void mfl_js_skip(const char** p) { /* skip one JSON value, including extra object fields */
     mfl_js_ws(p);
     char c = **p;
-    if (c == '"') { mfl_js_str(p); return; }
+    if (c == '"') { mfl_js_skipstr(p); return; }
     if (c == '{') { (*p)++; mfl_js_ws(p); if (**p=='}') { (*p)++; return; }
-        while (1) { mfl_js_str(p); mfl_js_ws(p); if (**p==':') (*p)++; mfl_js_skip(p); mfl_js_ws(p); if (**p==',') { (*p)++; continue; } break; }
+        while (1) { mfl_js_skipstr(p); mfl_js_ws(p); if (**p==':') (*p)++; mfl_js_skip(p); mfl_js_ws(p); if (**p==',') { (*p)++; continue; } break; }
         if (**p=='}') (*p)++; return; }
     if (c == '[') { (*p)++; mfl_js_ws(p); if (**p==']') { (*p)++; return; }
         while (1) { mfl_js_skip(p); mfl_js_ws(p); if (**p==',') { (*p)++; continue; } break; }
@@ -5260,7 +5363,596 @@ static void mfl_net_init(void) {}
 #endif
 `
 
+// resolverRuntime provides mfl_getaddrinfo/mfl_freeaddrinfo, the drop-in
+// wrappers every socket runtime calls instead of getaddrinfo/freeaddrinfo.
+// Normally they forward to libc. For a static glibc build — `machin build
+// --static` adds -DMFL_STATIC — the libc resolver is unusable: getaddrinfo()
+// dlopen()s NSS modules (libnss_files/libnss_dns) that link against the HOST's
+// libc.so.6, and a host glibc older than the build's dies in the second
+// libc's startup (SIGFPE in __libc_early_init) before the program can report
+// anything (#764). On glibc only (__GLIBC__), the wrappers below therefore
+// resolve names without NSS: numeric literals, /etc/hosts, then A/AAAA
+// queries over UDP to the nameservers in /etc/resolv.conf — no dlopen, no
+// second libc. musl needs none of this: its own resolver does no NSS, and
+// __GLIBC__ is never defined for it, so it keeps the libc path.
+const resolverRuntime = `/* name resolution wrappers (#764): mfl_getaddrinfo/mfl_freeaddrinfo
+   stand in for getaddrinfo/freeaddrinfo at every runtime call site. See the
+   Go-side comment for why the static-glibc path resolves names itself. */
+#if defined(MFL_STATIC) && defined(__GLIBC__)
+#define MFL_OWN_RESOLVER 1
+#include <arpa/inet.h>
+#include <poll.h>
+#include <strings.h>
+#include <sys/auxv.h>
+#include <sys/random.h>
+#endif
+
+#ifdef MFL_OWN_RESOLVER
+
+#define MFL_DNS_MAXNS      3
+#define MFL_DNS_MAXADDR    8
+#define MFL_DNS_MAXCAND    8
+#define MFL_DNS_RCV_BUFSZ  4096
+#define MFL_DNS_QUERY_MS   2000
+#define MFL_DNS_TOTAL_MS   8000
+
+typedef struct { int family; struct in_addr a4; struct in6_addr a6; } mfl_raddr;
+typedef struct { int family; struct in_addr a4; struct in6_addr a6; } mfl_rns;
+
+static int mfl_resolve(const char* node, const char* service,
+                       const struct addrinfo* hints, struct addrinfo** res);
+static void mfl_freeaddrinfo(struct addrinfo* res);
+
+static int mfl_name_eq(const char* a, const char* b) {
+    return strcasecmp(a, b) == 0;
+}
+
+/* MFL_HOSTS_FILE / MFL_RESOLV_CONF relocate the two config files — for images
+   that keep them somewhere else, and for tests. Ignored in a setuid/setgid
+   process, where the caller must not be able to redirect name resolution. */
+static const char* mfl_resolver_env(const char* name) {
+    return getauxval(AT_SECURE) ? NULL : getenv(name);
+}
+static const char* mfl_hosts_path(void) {
+    const char* p = mfl_resolver_env("MFL_HOSTS_FILE");
+    return (p && *p) ? p : "/etc/hosts";
+}
+static const char* mfl_resolv_path(void) {
+    const char* p = mfl_resolver_env("MFL_RESOLV_CONF");
+    return (p && *p) ? p : "/etc/resolv.conf";
+}
+
+/* /etc/hosts: files before dns, like nsswitch's default order. Only wanted
+   families are collected so a later DNS pass never fights a hosts hit. */
+static int mfl_hosts_lookup(const char* node, int want4, int want6,
+                            mfl_raddr* out, int max) {
+    FILE* f = fopen(mfl_hosts_path(), "r");
+    if (!f) return 0;
+    char line[512];
+    int n = 0;
+    while (n < max && fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || !*p) continue;
+        char* sp = p;
+        while (*sp && *sp != ' ' && *sp != '\t' && *sp != '\n' && *sp != '#') sp++;
+        char sc = *sp; *sp = 0;
+        struct in_addr a4; struct in6_addr a6;
+        int fam = 0;
+        if (want4 && inet_pton(AF_INET, p, &a4) == 1) fam = AF_INET;
+        else if (want6 && inet_pton(AF_INET6, p, &a6) == 1) fam = AF_INET6;
+        *sp = sc;
+        if (!fam) continue;
+        for (char* t = sp; n < max; ) {
+            while (*t == ' ' || *t == '\t') t++;
+            if (!*t || *t == '#' || *t == '\n') break;
+            char* e = t;
+            while (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != '#') e++;
+            char ec = *e; *e = 0;
+            if (mfl_name_eq(t, node)) {
+                out[n].family = fam;
+                if (fam == AF_INET) out[n].a4 = a4; else out[n].a6 = a6;
+                n++;
+            }
+            *e = ec;
+            t = e;
+        }
+    }
+    fclose(f);
+    return n;
+}
+
+/* /etc/resolv.conf: up to maxns nameserver addresses plus the search/domain
+   expansion list (glibc's defaults are 3 servers, 6 search domains). */
+static void mfl_resolv_load(mfl_rns* nss, int maxns,
+                            char search[][256], int maxcand,
+                            int* nns, int* nsearch, int* ndots) {
+    *nns = 0; *nsearch = 0; *ndots = 1;
+    FILE* f = fopen(mfl_resolv_path(), "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || !*p) continue;
+        char* e = p;
+        while (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != '#') e++;
+        size_t kw = (size_t)(e - p);
+        char kc = *e; *e = 0;
+        char* val = kc ? e + 1 : e; /* never step past the terminator */
+        while (*val == ' ' || *val == '\t') val++;
+        if (kw == 10 && strncmp(p, "nameserver", 10) == 0) {
+            char vb[256]; size_t vl = 0;
+            while (val[vl] && val[vl] != ' ' && val[vl] != '\t' &&
+                   val[vl] != '\n' && val[vl] != '#' && vl < 255) {
+                vb[vl] = val[vl]; vl++;
+            }
+            vb[vl] = 0;
+            if (*nns < maxns) {
+                struct in_addr a4; struct in6_addr a6;
+                if (inet_pton(AF_INET, vb, &a4) == 1) {
+                    nss[*nns].family = AF_INET; nss[*nns].a4 = a4; (*nns)++;
+                } else if (inet_pton(AF_INET6, vb, &a6) == 1) {
+                    nss[*nns].family = AF_INET6; nss[*nns].a6 = a6; (*nns)++;
+                }
+            }
+        } else if (kw == 6 && strncmp(p, "search", 6) == 0) {
+            while (*val && *val != '\n' && *val != '#' && *nsearch < maxcand) {
+                while (*val == ' ' || *val == '\t') val++;
+                if (!*val || *val == '\n' || *val == '#') break;
+                char* ve = val;
+                while (*ve && *ve != ' ' && *ve != '\t' && *ve != '\n' && *ve != '#') ve++;
+                char vc = *ve; *ve = 0;
+                strncpy(search[*nsearch], val, 255);
+                search[*nsearch][255] = 0;
+                (*nsearch)++;
+                *ve = vc;
+                val = ve;
+            }
+        } else if (kw == 7 && strncmp(p, "options", 7) == 0) {
+            const char* nd = strstr(val, "ndots:");
+            if (nd) {
+                long v = strtol(nd + 6, NULL, 10);
+                *ndots = v < 0 ? 0 : v > 15 ? 15 : (int)v;
+            }
+        } else if (kw == 6 && strncmp(p, "domain", 6) == 0 && *nsearch == 0) {
+            char vb[256]; size_t vl = 0;
+            while (val[vl] && val[vl] != ' ' && val[vl] != '\t' &&
+                   val[vl] != '\n' && val[vl] != '#' && vl < 255) {
+                vb[vl] = val[vl]; vl++;
+            }
+            vb[vl] = 0;
+            if (*vb) {
+                strncpy(search[0], vb, 255); search[0][255] = 0;
+                *nsearch = 1;
+            }
+        }
+        *e = kc;
+    }
+    fclose(f);
+}
+
+static uint16_t mfl_ru16(const uint8_t* p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+static void mfl_wu16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
+}
+static int64_t mfl_dns_now_ms(void) {
+    /* monotonic, and NOT mfl_now_ms: that one logs to the record/replay I/O
+       queue, which an internal timer must never touch. */
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* DNS-label-encode a hostname (trailing dots stripped); 0 on a bad name. */
+static size_t mfl_dns_name_enc(uint8_t* out, const char* name) {
+    size_t nl = strlen(name);
+    while (nl && name[nl - 1] == '.') nl--;
+    if (!nl || nl > 253) return 0;
+    size_t o = 0, start = 0;
+    for (size_t i = 0; i <= nl; i++) {
+        if (i == nl || name[i] == '.') {
+            size_t l = i - start;
+            if (!l || l > 63 || o + l + 2 > 255) return 0;
+            out[o++] = (uint8_t)l;
+            memcpy(out + o, name + start, l);
+            o += l;
+            start = i + 1;
+        }
+    }
+    out[o++] = 0;
+    return o;
+}
+
+static size_t mfl_dns_query_build(uint8_t* q, const char* name,
+                                  uint16_t qtype, uint16_t id) {
+    memset(q, 0, 12);
+    mfl_wu16(q, id);
+    mfl_wu16(q + 2, 0x0100);  /* standard query, recursion desired */
+    mfl_wu16(q + 4, 1);       /* QDCOUNT */
+    size_t n = mfl_dns_name_enc(q + 12, name);
+    if (!n) return 0;
+    size_t o = 12 + n;
+    mfl_wu16(q + o, qtype);
+    mfl_wu16(q + o + 2, 1);   /* QCLASS IN */
+    return o + 4;
+}
+
+/* skip a (possibly compressed) name in a DNS message; returns the offset just
+   past it in the original stream, or -1 on a malformed name. */
+static int mfl_dns_skip_name(const uint8_t* m, size_t len, size_t off) {
+    size_t ret = 0;
+    int jumps = 0;
+    for (;;) {
+        if (off >= len) return -1;
+        uint8_t c = m[off];
+        if (c == 0) return ret ? (int)ret : (int)(off + 1);
+        if ((c & 0xc0) == 0xc0) {
+            if (off + 1 >= len || ++jumps > 32) return -1;
+            if (!ret) ret = off + 2;
+            off = ((size_t)(c & 0x3f) << 8) | (size_t)m[off + 1];
+            continue;
+        }
+        if ((c & 0xc0) != 0) return -1;
+        off += 1 + (size_t)c;
+        if (off > len) return -1;
+    }
+}
+
+/* collect A/AAAA answers; 0 ok, -2 NXDOMAIN, -1 malformed. */
+static int mfl_dns_parse(const uint8_t* m, size_t len, uint16_t id,
+                         mfl_raddr* addrs, int max, int* naddr) {
+    if (len < 12 || mfl_ru16(m) != id) return -1;
+    uint16_t flags = mfl_ru16(m + 2);
+    if (!(flags & 0x8000)) return -1;
+    uint16_t rcode = flags & 0x000f;
+    if (rcode == 3) return -2;
+    if (rcode != 0) return -1;
+    uint16_t qd = mfl_ru16(m + 4), an = mfl_ru16(m + 6);
+    size_t off = 12;
+    for (uint16_t i = 0; i < qd; i++) {
+        int e = mfl_dns_skip_name(m, len, off);
+        if (e < 0 || (size_t)e + 4 > len) return -1;
+        off = (size_t)e + 4;
+    }
+    for (uint16_t i = 0; i < an; i++) {
+        int e = mfl_dns_skip_name(m, len, off);
+        if (e < 0 || (size_t)e + 10 > len) return -1;
+        off = (size_t)e;
+        uint16_t type = mfl_ru16(m + off);
+        uint16_t rdlen = mfl_ru16(m + off + 8);
+        off += 10;
+        if (off + rdlen > len) return -1;
+        if (*naddr < max) {
+            if (type == 1 && rdlen == 4) {
+                struct in_addr a;
+                memcpy(&a, m + off, 4);
+                int dup = 0;
+                for (int j = 0; j < *naddr; j++)
+                    if (addrs[j].family == AF_INET &&
+                        memcmp(&addrs[j].a4, &a, 4) == 0) dup = 1;
+                if (!dup) {
+                    addrs[*naddr].family = AF_INET;
+                    addrs[*naddr].a4 = a;
+                    (*naddr)++;
+                }
+            } else if (type == 28 && rdlen == 16) {
+                struct in6_addr a;
+                memcpy(&a, m + off, 16);
+                int dup = 0;
+                for (int j = 0; j < *naddr; j++)
+                    if (addrs[j].family == AF_INET6 &&
+                        memcmp(&addrs[j].a6, &a, 16) == 0) dup = 1;
+                if (!dup) {
+                    addrs[*naddr].family = AF_INET6;
+                    addrs[*naddr].a6 = a;
+                    (*naddr)++;
+                }
+            }
+        }
+        off += rdlen;
+    }
+    return 0;
+}
+
+/* does the reply repeat our question? Names compare case-insensitively (label
+   length bytes are below 'A', so folding leaves them alone). */
+static int mfl_dns_same_question(const uint8_t* r, size_t rlen,
+                                 const uint8_t* q, size_t qlen) {
+    if (rlen < qlen || mfl_ru16(r + 4) != 1) return 0;
+    for (size_t i = 12; i < qlen; i++) {
+        uint8_t a = r[i], b = q[i];
+        if (i < qlen - 4) {
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+        }
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* one UDP query/response exchange on a socket connected to the nameserver, so
+   the kernel drops datagrams from any other address; returns the parse result: 0 ok (answers may
+   be empty), -1 timeout/server error, -2 NXDOMAIN. */
+static int mfl_dns_ask(int fd, const char* name, uint16_t qtype,
+                       mfl_raddr* addrs, int max, int* naddr, int64_t deadline) {
+    uint8_t q[512];
+    /* an unpredictable query id: with the random source port, what an off-path
+       attacker has to guess to forge an answer */
+    uint16_t id;
+    if (getrandom(&id, sizeof(id), 0) != (ssize_t)sizeof(id)) return -1;
+    size_t qlen = mfl_dns_query_build(q, name, qtype, id);
+    if (!qlen) return -1;
+    if (send(fd, (const char*)q, qlen, 0) != (ssize_t)qlen) return -1;
+    uint8_t r[MFL_DNS_RCV_BUFSZ];
+    int tries = 0;
+    for (;;) {
+        int64_t left = deadline - mfl_dns_now_ms();
+        if (left <= 0 || ++tries > 8) return -1;
+        struct pollfd pfd;
+        pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
+        int pr = poll(&pfd, 1, left > MFL_DNS_QUERY_MS ? MFL_DNS_QUERY_MS : (int)left);
+        if (pr <= 0) return -1;
+        if (!(pfd.revents & POLLIN)) return -1;
+        ssize_t n = recv(fd, (char*)r, sizeof(r), 0);
+        if (n < 0) { if (errno == EINTR) { tries--; continue; } return -1; }
+        if (n < 12) continue;
+        /* ignore stray datagrams (late answers to an earlier query) */
+        if (mfl_ru16(r) != id || !(mfl_ru16(r + 2) & 0x8000)) continue;
+        if (!mfl_dns_same_question(r, (size_t)n, q, qlen)) continue;
+        return mfl_dns_parse(r, (size_t)n, id, addrs, max, naddr);
+    }
+}
+
+/* a UDP socket connected to port 53 of one nameserver, or -1. */
+static int mfl_dns_open(const mfl_rns* ns) {
+    struct sockaddr_storage sa;
+    memset(&sa, 0, sizeof(sa));
+    socklen_t sl;
+    if (ns->family == AF_INET) {
+        struct sockaddr_in* s = (struct sockaddr_in*)&sa;
+        s->sin_family = AF_INET;
+        s->sin_port = htons(53);
+        memcpy(&s->sin_addr, &ns->a4, 4);
+        sl = sizeof(*s);
+    } else {
+        struct sockaddr_in6* s = (struct sockaddr_in6*)&sa;
+        s->sin6_family = AF_INET6;
+        s->sin6_port = htons(53);
+        memcpy(&s->sin6_addr, &ns->a6, 16);
+        sl = sizeof(*s);
+    }
+    int fd = socket(ns->family, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr*)&sa, sl) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+/* resolve one candidate name on one nameserver: A then AAAA. Returns 0 (the
+   name was processed; addrs may have grown), -1 the server did not answer
+   usefully, -2 the name does not exist. */
+static int mfl_dns_name(int fd, const char* name,
+                        int want4, int want6,
+                        mfl_raddr* addrs, int max, int* naddr,
+                        int64_t deadline) {
+    int before = *naddr;
+    if (want4) {
+        int r = mfl_dns_ask(fd, name, 1,
+                            addrs, max, naddr, deadline);
+        if (r == -2) return -2;
+        if (r == -1) return -1;
+    }
+    if (want6) {
+        int r = mfl_dns_ask(fd, name, 28,
+                            addrs, max, naddr, deadline);
+        /* NXDOMAIN or silence on AAAA keeps whatever A already gave */
+        if (r == -1) return *naddr > before ? 0 : -1;
+    }
+    return 0;
+}
+
+static int mfl_ai_push(struct addrinfo** head, struct addrinfo** tail,
+                       int family, int socktype,
+                       struct sockaddr* sa, socklen_t salen) {
+    struct addrinfo* ai = (struct addrinfo*)calloc(1, sizeof(struct addrinfo));
+    if (!ai) return -1;
+    ai->ai_family = family;
+    ai->ai_socktype = socktype;
+    ai->ai_protocol = socktype == SOCK_STREAM ? IPPROTO_TCP :
+                      socktype == SOCK_DGRAM ? IPPROTO_UDP : 0;
+    ai->ai_addrlen = salen;
+    ai->ai_addr = (struct sockaddr*)malloc(salen);
+    if (!ai->ai_addr) { free(ai); return -1; }
+    memcpy(ai->ai_addr, sa, salen);
+    if (*tail) (*tail)->ai_next = ai; else *head = ai;
+    *tail = ai;
+    return 0;
+}
+
+/* the getaddrinfo-shaped resolver: literals, /etc/hosts, DNS. Returns an
+   EAI_* code; *res is an addrinfo list the caller frees with
+   mfl_freeaddrinfo. */
+static int mfl_resolve(const char* node, const char* service,
+                       const struct addrinfo* hints, struct addrinfo** res) {
+    *res = NULL;
+    int want4 = 1, want6 = 1, socktype = SOCK_STREAM, passive = 0;
+    if (hints) {
+        if (hints->ai_family == AF_INET) want6 = 0;
+        else if (hints->ai_family == AF_INET6) want4 = 0;
+        if (hints->ai_socktype) socktype = (int)hints->ai_socktype;
+        if (hints->ai_flags & AI_PASSIVE) passive = 1;
+    }
+    long port = 0;
+    if (service && *service) {
+        char* e = NULL;
+        port = strtol(service, &e, 10);
+        if (!e || *e || port < 0 || port > 65535) return EAI_SERVICE;
+    }
+    mfl_raddr addrs[MFL_DNS_MAXADDR];
+    int naddr = 0, i, dns_timeout = 0;
+
+    if (!node || !*node) {
+        if (!passive) return EAI_NONAME;
+        /* bind-any: the wildcard address(es) */
+        if (want4 && naddr < MFL_DNS_MAXADDR) {
+            addrs[naddr].family = AF_INET;
+            memset(&addrs[naddr].a4, 0, sizeof(addrs[naddr].a4));
+            naddr++;
+        }
+        if (want6 && naddr < MFL_DNS_MAXADDR) {
+            addrs[naddr].family = AF_INET6;
+            memset(&addrs[naddr].a6, 0, sizeof(addrs[naddr].a6));
+            naddr++;
+        }
+    } else {
+        struct in_addr a4; struct in6_addr a6;
+        int fam = 0;
+        if (inet_pton(AF_INET, node, &a4) == 1) fam = AF_INET;
+        else if (inet_pton(AF_INET6, node, &a6) == 1) fam = AF_INET6;
+        if (fam) {
+            if ((fam == AF_INET && want4) || (fam == AF_INET6 && want6)) {
+                addrs[0].family = fam;
+                if (fam == AF_INET) addrs[0].a4 = a4; else addrs[0].a6 = a6;
+                naddr = 1;
+            }
+        } else {
+            naddr = mfl_hosts_lookup(node, want4, want6, addrs, MFL_DNS_MAXADDR);
+            /* localhost fallback for images with no /etc/hosts entry */
+            if (mfl_name_eq(node, "localhost") && naddr < MFL_DNS_MAXADDR) {
+                int have4 = 0, have6 = 0;
+                for (i = 0; i < naddr; i++) {
+                    if (addrs[i].family == AF_INET) have4 = 1; else have6 = 1;
+                }
+                if (want4 && !have4) {
+                    addrs[naddr].family = AF_INET;
+                    addrs[naddr].a4.s_addr = htonl(INADDR_LOOPBACK);
+                    naddr++;
+                }
+                if (want6 && !have6 && naddr < MFL_DNS_MAXADDR) {
+                    addrs[naddr].family = AF_INET6;
+                    memset(&addrs[naddr].a6, 0, sizeof(addrs[naddr].a6));
+                    addrs[naddr].a6.s6_addr[15] = 1;
+                    naddr++;
+                }
+            }
+            if (naddr == 0) {
+                /* DNS: nameservers + search domains from /etc/resolv.conf */
+                mfl_rns nss[MFL_DNS_MAXNS];
+                char search[MFL_DNS_MAXCAND][256];
+                int nn = 0, nsrch = 0, ndots = 1;
+                mfl_resolv_load(nss, MFL_DNS_MAXNS, search,
+                                MFL_DNS_MAXCAND, &nn, &nsrch, &ndots);
+                if (nn == 0) { /* as glibc does: ask the local host */
+                    nss[0].family = AF_INET;
+                    nss[0].a4.s_addr = htonl(INADDR_LOOPBACK);
+                    nn = 1;
+                }
+                if (nn > 0) {
+                    /* resolv.conf's order: a name with at least ndots dots is
+                       tried as written first, otherwise after the search
+                       domains; a trailing dot means as written only */
+                    char cands[MFL_DNS_MAXCAND + 1][256];
+                    int nc = 0, dots = 0;
+                    for (const char* d = node; *d; d++) if (*d == '.') dots++;
+                    int rooted = node[strlen(node) - 1] == '.';
+                    int bare_first = rooted || dots >= ndots;
+                    if (bare_first) snprintf(cands[nc++], 256, "%s", node);
+                    for (int k = 0; !rooted && k < nsrch && nc < MFL_DNS_MAXCAND; k++)
+                        snprintf(cands[nc++], 256, "%s.%s", node, search[k]);
+                    if (!bare_first) snprintf(cands[nc++], 256, "%s", node);
+                    int64_t deadline = mfl_dns_now_ms() + MFL_DNS_TOTAL_MS;
+                    int resolved = 0;
+                    for (int si = 0; si < nn && !resolved; si++) {
+                        int fd = mfl_dns_open(&nss[si]);
+                        if (fd < 0) continue;
+                        int answered = 1;
+                        for (int ci = 0; ci < nc && !resolved; ci++) {
+                            int before = naddr;
+                            int r = mfl_dns_name(fd, cands[ci],
+                                                 want4, want6, addrs,
+                                                 MFL_DNS_MAXADDR, &naddr,
+                                                 deadline);
+                            if (r == -1) { dns_timeout = 1; answered = 0; break; }
+                            if (r == -2) continue;
+                            if (naddr > before) resolved = 1;
+                        }
+                        /* a server that answered for every candidate is
+                           final: another one is only for a failed one */
+                        if (answered) resolved = 1;
+                        close(fd);
+                    }
+                }
+            }
+        }
+    }
+
+    /* emit the addrinfo list (every collected address is already a wanted
+       family; the check stays as a guard) */
+    struct addrinfo* head = NULL;
+    struct addrinfo* tail = NULL;
+    for (i = 0; i < naddr; i++) {
+        if (addrs[i].family == AF_INET && want4) {
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons((uint16_t)port);
+            sa.sin_addr = addrs[i].a4;
+            if (mfl_ai_push(&head, &tail, AF_INET, socktype,
+                            (struct sockaddr*)&sa, sizeof(sa)) != 0) goto nomem;
+        } else if (addrs[i].family == AF_INET6 && want6) {
+            struct sockaddr_in6 sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin6_family = AF_INET6;
+            sa.sin6_port = htons((uint16_t)port);
+            sa.sin6_addr = addrs[i].a6;
+            if (mfl_ai_push(&head, &tail, AF_INET6, socktype,
+                            (struct sockaddr*)&sa, sizeof(sa)) != 0) goto nomem;
+        }
+    }
+    if (!head) return dns_timeout ? EAI_AGAIN : EAI_NONAME;
+    *res = head;
+    return 0;
+nomem:
+    while (head) {
+        struct addrinfo* nx = head->ai_next;
+        free(head->ai_addr);
+        free(head);
+        head = nx;
+    }
+    return EAI_MEMORY;
+}
+
+#endif /* MFL_OWN_RESOLVER */
+
+static int mfl_getaddrinfo(const char* node, const char* service,
+                           const struct addrinfo* hints, struct addrinfo** res) {
+#ifdef MFL_OWN_RESOLVER
+    return mfl_resolve(node, service, hints, res);
+#else
+    return getaddrinfo(node, service, hints, res);
+#endif
+}
+
+static void mfl_freeaddrinfo(struct addrinfo* res) {
+#ifdef MFL_OWN_RESOLVER
+    while (res) {
+        struct addrinfo* nx = res->ai_next;
+        free(res->ai_addr);
+        free(res);
+        res = nx;
+    }
+#else
+    freeaddrinfo(res);
+#endif
+}
+`
+
 const netRuntime = `/* networking: the low-level shape of Go's net package */
+#ifndef _WIN32
+#include <poll.h>
+#endif
 /* listen_on: bind a listening socket to a SPECIFIC address, which listen(port)
    cannot do -- it hardcodes INADDR_ANY. A server told to serve 127.0.0.1 was
    therefore reachable from the whole network, and had no way not to be: essaim's
@@ -5280,7 +5972,7 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
     hints.ai_flags = AI_PASSIVE;
     const char* h = (host && *host && strcmp(host, "0.0.0.0") != 0) ? host : NULL;
     char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
-    if (getaddrinfo(h, ps, &hints, &res) != 0) {
+    if (mfl_getaddrinfo(h, ps, &hints, &res) != 0) {
         if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
         return -1;
     }
@@ -5292,7 +5984,7 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
         if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, 64) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
     }
-    freeaddrinfo(res);
+    mfl_freeaddrinfo(res);
     if (fd < 0) perror("listen_on");
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
@@ -5377,7 +6069,7 @@ static int64_t mfl_dial(const char* host, int64_t port) {
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
-    if (getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
+    if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
@@ -5385,9 +6077,198 @@ static int64_t mfl_dial(const char* host, int64_t port) {
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
     }
-    freeaddrinfo(res);
+    mfl_freeaddrinfo(res);
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
+}
+/* sock_read / sock_shutdown / dial_timeout: what a relay needs and read_bytes /
+   dial cannot say -- why a read came back empty, how to end one direction, and a
+   bounded connect that reports why it failed. */
+typedef struct { mfl_bytes data; char* err; } mfl_sock_read_result;
+static const char* mfl_sock_read_class(void) { /* call right after a failed recv */
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) return "timeout";
+    if (e == WSAECONNRESET) return "reset";
+#else
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return "timeout";
+    if (errno == ECONNRESET) return "reset";
+#endif
+    /* ETIMEDOUT lands here on purpose: it means the connection itself died, while
+       "timeout" is a socket_timeout expiry a caller may retry. */
+    return "error";
+}
+static mfl_sock_read_result mfl_sock_read(int64_t fd) {
+    mfl_sock_read_result R;
+    if (mfl_rr_mode == 2) {
+        size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L);
+        R.data.data = (uint8_t*)mfl_alloc(L ? L : 1); R.data.len = (int64_t)L;
+        if (L) memcpy(R.data.data, s, L);
+        free(s);
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    R.data.data = (uint8_t*)mfl_alloc(65536);
+    const char* err = "";
+    ssize_t n;
+    mfl_dl_io_park(1);
+    for (;;) {
+        n = MFL_SOCK_READ(fd, R.data.data, 65536);
+#ifndef _WIN32
+        if (n < 0 && errno == EINTR) continue; /* a signal is not a socket failure */
+#endif
+        break;
+    }
+    if (n == 0) err = "eof";
+    else if (n < 0) err = mfl_sock_read_class();
+    mfl_dl_io_park(0);
+    if (n > 0) mfl_dl_note(); /* got data = progress */
+    R.data.len = n > 0 ? (int64_t)n : 0;
+    R.err = (char*)err;
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_bytes((char*)R.data.data, (size_t)R.data.len);
+        mfl_rr_io_log_bytes(err, strlen(err));
+    }
+    return R;
+}
+static int64_t mfl_sock_shutdown(int64_t fd, const char* how) {
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    int h = -1;
+    how = mfl_s(how); /* a zero-value string can be NULL */
+#ifdef _WIN32
+    if (strcmp(how, "read") == 0) h = SD_RECEIVE;
+    else if (strcmp(how, "write") == 0) h = SD_SEND;
+    else if (strcmp(how, "both") == 0) h = SD_BOTH;
+    int64_t r = (h >= 0 && shutdown((SOCKET)fd, h) == 0) ? 0 : -1;
+#else
+    if (strcmp(how, "read") == 0) h = SHUT_RD;
+    else if (strcmp(how, "write") == 0) h = SHUT_WR;
+    else if (strcmp(how, "both") == 0) h = SHUT_RDWR;
+    int64_t r = (h >= 0 && shutdown((int)fd, h) == 0) ? 0 : -1;
+#endif
+    if (r == 0) mfl_dl_note(); /* it releases a blocked reader: progress */
+    if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
+    return r;
+}
+typedef struct { int64_t fd; char* err; } mfl_dial_timeout_result;
+static int64_t mfl_mono_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+static const char* mfl_connect_class(int e) {
+#ifdef _WIN32
+    if (e == WSAECONNREFUSED) return "refused";
+    if (e == WSAETIMEDOUT) return "timeout";
+    if (e == WSAENETUNREACH || e == WSAEHOSTUNREACH || e == WSAENETDOWN || e == WSAEHOSTDOWN) return "unreachable";
+#else
+    if (e == ECONNREFUSED) return "refused";
+    if (e == ETIMEDOUT) return "timeout";
+    if (e == ENETUNREACH || e == EHOSTUNREACH || e == ENETDOWN) return "unreachable";
+#ifdef EHOSTDOWN
+    if (e == EHOSTDOWN) return "unreachable";
+#endif
+#endif
+    return "error";
+}
+static int mfl_sock_blocking(int fd, int blocking) {
+#ifdef _WIN32
+    u_long nb = blocking ? 0 : 1;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &nb) == 0 ? 0 : -1;
+#else
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, blocking ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK)) < 0 ? -1 : 0;
+#endif
+}
+/* wait until a non-blocking connect on fd finishes or deadline (<0 = none) passes;
+   returns "" once connected, else why not. */
+static const char* mfl_connect_wait(int fd, int64_t deadline) {
+    for (;;) {
+        int64_t left = -1;
+        if (deadline >= 0) {
+            left = deadline - mfl_mono_ms();
+            if (left < 0) left = 0;
+            if (left > 1000000000) left = 1000000000;
+        }
+#ifdef _WIN32
+        /* select, not WSAPoll: older Windows never reports a failed connect there */
+        fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET((SOCKET)fd, &wr); FD_SET((SOCKET)fd, &ex);
+        struct timeval tv; tv.tv_sec = (long)(left / 1000); tv.tv_usec = (long)((left % 1000) * 1000);
+        int n = select(0, NULL, &wr, &ex, left < 0 ? NULL : &tv);
+        if (n < 0) return "error";
+#else
+        struct pollfd p; p.fd = fd; p.events = POLLOUT; p.revents = 0;
+        int n = poll(&p, 1, (int)left);
+        if (n < 0 && errno == EINTR) continue; /* the deadline still stands */
+        if (n < 0) return "error";
+#endif
+        if (n == 0) {
+            if (deadline >= 0 && mfl_mono_ms() >= deadline) return "timeout";
+            continue;
+        }
+        int soerr = 0; socklen_t sl = sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (void*)&soerr, &sl) != 0) return "error";
+        return soerr == 0 ? "" : mfl_connect_class(soerr);
+    }
+}
+/* dial_timeout: dial with one ms budget over all resolved addresses (ms <= 0 = no
+   limit of our own). Name resolution is not covered. The fd comes back blocking. */
+static mfl_dial_timeout_result mfl_dial_timeout(const char* host, int64_t port, int64_t ms) {
+    mfl_dial_timeout_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    mfl_net_init();
+    host = mfl_s(host); /* NULL would resolve to loopback; "" is a dns error */
+    int fd = -1;
+    const char* err = "error";
+    struct addrinfo hints, *res, *rp;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    char ps[24]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
+    if (port < 0 || port > 65535) {
+        /* err stays "error": the resolver would silently truncate the number */
+    } else if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) {
+        err = "dns";
+    } else {
+        int64_t deadline = -1;
+        if (ms > 0) deadline = mfl_mono_ms() + (ms > 1000000000000LL ? 1000000000000LL : ms);
+        for (rp = res; rp; rp = rp->ai_next) {
+            if (deadline >= 0 && mfl_mono_ms() >= deadline) { err = "timeout"; break; }
+            fd = (int)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) { fd = -1; continue; }
+            if (mfl_sock_blocking(fd, 0) != 0) {
+                err = "error";
+            } else if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) {
+                err = "";
+            } else {
+#ifdef _WIN32
+                int e = WSAGetLastError();
+                err = e == WSAEWOULDBLOCK ? mfl_connect_wait(fd, deadline) : mfl_connect_class(e);
+#else
+                /* after EINTR the connect carries on in the background, like EINPROGRESS */
+                err = (errno == EINPROGRESS || errno == EINTR) ? mfl_connect_wait(fd, deadline) : mfl_connect_class(errno);
+#endif
+            }
+            if (!*err && mfl_sock_blocking(fd, 1) != 0) err = "error";
+            if (!*err) break;
+            MFL_CLOSESOCK(fd); fd = -1;
+        }
+        mfl_freeaddrinfo(res);
+    }
+    R.fd = fd;
+    R.err = (char*)err;
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(err, strlen(err));
+    }
+    return R;
 }
 static char* mfl_read(int64_t fd) {
     /* a socket read is external input, like read_file/read_stdin — record the bytes so
@@ -5573,9 +6454,9 @@ static int64_t mfl_udp_sendto(int64_t fd, const char* host, int64_t port, mfl_by
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
     char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
-    if (getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
+    if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     ssize_t n = sendto((int)fd, (const char*)b.data, (size_t)b.len, 0, res->ai_addr, (int)res->ai_addrlen);
-    freeaddrinfo(res);
+    mfl_freeaddrinfo(res);
     int64_t r = (int64_t)n;
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
@@ -5637,7 +6518,9 @@ static mfl_udp_result mfl_udp_recvfrom(int64_t fd) {
 // only when raw_mode/read_key is used (a browser app references neither).
 const ttyRuntime = `/* terminal raw mode + non-blocking single-key read (for TUIs and games).
    raw_mode(1) puts the tty in cbreak + no-echo with VMIN=0/VTIME=0 so reads
-   never block; raw_mode(0) restores the saved settings.
+   never block; raw_mode(2) also turns signal keys off, so Ctrl-C arrives as a
+   byte; raw_mode(0) restores the saved settings, and so does the program
+   exiting or dying on SIGINT/SIGTERM/SIGHUP/SIGQUIT (#756).
 
    Windows has no termios (#517). The console equivalent clears the two flags
    that make it cook input, and a non-console handle — a pipe, a file, NUL —
@@ -5648,16 +6531,21 @@ const ttyRuntime = `/* terminal raw mode + non-blocking single-key read (for TUI
 #include <conio.h>
 static DWORD mfl_tty_saved_mode = 0;
 static int mfl_tty_raw = 0;
+static void mfl_tty_restore(void) {
+    if (mfl_tty_raw) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mfl_tty_saved_mode);
+}
 static int64_t mfl_raw_mode(int64_t on) {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     if (h == INVALID_HANDLE_VALUE || h == NULL) return -1;
     if (on) {
-        if (mfl_tty_raw) return 0;
-        DWORD m;
-        if (!GetConsoleMode(h, &m)) return -1;   /* not a console: same as tcgetattr on a pipe */
+        DWORD m = mfl_tty_saved_mode;
+        if (!mfl_tty_raw && !GetConsoleMode(h, &m)) return -1;   /* not a console: same as tcgetattr on a pipe */
         mfl_tty_saved_mode = m;
         m &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        if (on == 2) m &= ~ENABLE_PROCESSED_INPUT;
         if (!SetConsoleMode(h, m)) return -1;
+        static int hooked = 0;
+        if (!hooked) { hooked = 1; atexit(mfl_tty_restore); }
         mfl_tty_raw = 1;
     } else {
         if (!mfl_tty_raw) return 0;
@@ -5691,17 +6579,44 @@ static char* mfl_read_key(void) {
 #else
 static struct termios mfl_tty_saved;
 static int mfl_tty_raw = 0;
+static void mfl_tty_restore(void) {
+    if (mfl_tty_raw) tcsetattr(STDIN_FILENO, TCSANOW, &mfl_tty_saved);
+}
+#ifndef __wasm__
+/* only async-signal-safe calls here. SA_RESETHAND has already restored the
+   default action, so the re-raise ends the process with the same signal. */
+static void mfl_tty_on_signal(int sig) { mfl_tty_restore(); raise(sig); }
+#endif
+static void mfl_tty_hook(void) {
+    static int hooked = 0;
+    if (hooked) return;
+    hooked = 1;
+    atexit(mfl_tty_restore);
+#ifndef __wasm__
+    int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+    for (int i = 0; i < 4; i++) {
+        struct sigaction old, sa;
+        /* leave an ignored (nohup) or already handled signal alone */
+        if (sigaction(sigs[i], NULL, &old) != 0 || old.sa_handler != SIG_DFL) continue;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = mfl_tty_on_signal;
+        sa.sa_flags = SA_RESETHAND;
+        sigaction(sigs[i], &sa, NULL);
+    }
+#endif
+}
 static int64_t mfl_raw_mode(int64_t on) {
     if (on) {
-        if (mfl_tty_raw) return 0;
-        struct termios t;
-        if (tcgetattr(STDIN_FILENO, &t) != 0) return -1;
+        struct termios t = mfl_tty_saved;
+        if (!mfl_tty_raw && tcgetattr(STDIN_FILENO, &t) != 0) return -1;
         mfl_tty_saved = t;
         t.c_lflag &= ~(ICANON | ECHO);
+        if (on == 2) t.c_lflag &= ~ISIG;
         t.c_cc[VMIN] = 0;
         t.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &t) != 0) return -1;
         mfl_tty_raw = 1;
+        mfl_tty_hook();
     } else {
         if (!mfl_tty_raw) return 0;
         tcsetattr(STDIN_FILENO, TCSANOW, &mfl_tty_saved);
@@ -5734,9 +6649,14 @@ static char* mfl_read_key(void) {
 // Emitted (and linked, -lz) only when a program calls zlib_compress/zlib_decompress.
 const zlibRuntime = `#include <zlib.h>
 
-/* zlib-compress data at the given level (0-9, -1 for default). Returns the
-   raw zlib stream bytes, or empty bytes if deflate fails. */
-static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
+/* Shared deflate pump behind zlib_compress (wbits 15) and deflate_compress
+   (wbits -15 — the raw zip method-8 payload). avail_in/avail_out are uInt, so
+   input is offered and output accepted in <=4 GiB windows. Input is fed with
+   Z_NO_FLUSH — under Z_FINISH deflate ends the stream the moment avail_in
+   hits 0, which would truncate at each window boundary — and Z_FINISH is used
+   only once every input byte has been consumed. The whole stream must fit the
+   bound-sized buffer; empty bytes on any failure. */
+static mfl_bytes mfl_zlib_deflate_w(mfl_bytes in, int wbits, int64_t level) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
     if (level < -1) level = -1;
     if (level > 9) level = 9;
@@ -5746,13 +6666,29 @@ static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
     z_stream z;
     memset(&z, 0, sizeof(z));
     z.next_in = in.data;
-    z.avail_in = (uInt)in.len;
     z.next_out = buf;
-    z.avail_out = (uInt)bound;
-    if (deflateInit2(&z, (int)level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return out;
-    int rc = deflate(&z, Z_FINISH);
+    if (deflateInit2(&z, (int)level, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK) return out;
+    size_t in_pos = 0, out_pos = 0;
+    int rc = Z_OK;
+    while (rc == Z_OK) {
+        int more_in = in_pos < (size_t)in.len;
+        if (z.avail_in == 0 && more_in) {
+            size_t left = (size_t)in.len - in_pos;
+            z.next_in = in.data + in_pos;
+            z.avail_in = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)left;
+        }
+        size_t room = (size_t)bound - out_pos;
+        if (room == 0) { rc = Z_BUF_ERROR; break; }
+        z.next_out = buf + out_pos;
+        z.avail_out = room > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)room;
+        uInt bin = z.avail_in, bout = z.avail_out;
+        rc = deflate(&z, more_in ? Z_NO_FLUSH : Z_FINISH);
+        in_pos += bin - z.avail_in;
+        out_pos += bout - z.avail_out;
+        if (bin == z.avail_in && bout == z.avail_out) { rc = Z_BUF_ERROR; break; }
+    }
     if (rc == Z_STREAM_END) {
-        out.len = (int64_t)z.total_out;
+        out.len = (int64_t)out_pos;
         out.data = (uint8_t*)mfl_alloc(out.len ? out.len : 1);
         if (out.len) memcpy(out.data, buf, (size_t)out.len);
     }
@@ -5760,41 +6696,107 @@ static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
     return out;
 }
 
-/* zlib-decompress a raw zlib stream. Returns the uncompressed bytes, or empty
-   bytes on any error (invalid data, wrong format, allocation failure). */
-static mfl_bytes mfl_zlib_decompress(mfl_bytes in) {
+/* zlib-compress data at the given level (0-9, -1 for default). Returns the
+   raw zlib stream bytes, or empty bytes if deflate fails. */
+static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
+    return mfl_zlib_deflate_w(in, 15, level);
+}
+
+/* Shared inflate core for zlib_decompress (wbits 15) and deflate_decompress
+   (wbits -15: raw deflate, the zip method-8 payload). The output buffer grows
+   on demand; max_out < 0 means unbounded, otherwise output longer than max_out
+   fails. The internal ceiling is max_out+1 so a stream ending exactly at the
+   bound still reports Z_STREAM_END rather than looking truncated. One byte of
+   headroom also keeps "exactly max_out" distinguishable from "over max_out".
+   avail_in/avail_out are uInt: input past 4 GiB is fed in windows and the
+   initial output guess is capped at 1 GiB (the grow loop takes over from
+   there). Empty bytes on any error (invalid data, wrong format, allocation
+   failure). */
+static mfl_bytes mfl_zlib_inflate(mfl_bytes in, int wbits, int64_t max_out) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
-    if (in.len == 0) return out;
+    if (in.len == 0 || max_out == 0) return out;
+    if (max_out < 0) max_out = INT64_MAX;
+    size_t lim = (size_t)max_out + 1;
     size_t cap = (size_t)in.len * 4;
     if (cap < 256) cap = 256;
+    if (cap > 0x40000000u) cap = 0x40000000u;
+    if (cap > lim) cap = lim;
     uint8_t* buf = (uint8_t*)malloc(cap);
     if (!buf) return out;
     z_stream z;
     memset(&z, 0, sizeof(z));
     z.next_in = in.data;
-    z.avail_in = (uInt)in.len;
-    z.next_out = buf;
-    z.avail_out = (uInt)cap;
-    if (inflateInit2(&z, 15) != Z_OK) { free(buf); return out; }
+    z.avail_in = in.len > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uInt)in.len;
+    if (inflateInit2(&z, wbits) != Z_OK) { free(buf); return out; }
+    size_t have = 0, in_pos = 0;
     for (;;) {
+        if (have == cap) {
+            if (cap >= lim) { free(buf); inflateEnd(&z); return out; }
+            size_t need = cap * 2;
+            if (need < cap || need > lim) need = lim;
+            uint8_t* nb = (uint8_t*)realloc(buf, need);
+            if (!nb) { free(buf); inflateEnd(&z); return out; }
+            buf = nb; cap = need;
+        }
+        z.next_out = buf + have;
+        size_t room = cap - have;
+        z.avail_out = room > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)room;
+        uInt before = z.avail_out, bin = z.avail_in;
         int rc = inflate(&z, Z_NO_FLUSH);
+        have += before - z.avail_out;
+        in_pos += bin - z.avail_in;
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK) { free(buf); inflateEnd(&z); return out; }
-        size_t have = (size_t)z.total_out;
-        size_t need = cap * 2;
-        uint8_t* nb = (uint8_t*)realloc(buf, need);
-        if (!nb) { free(buf); inflateEnd(&z); return out; }
-        buf = nb; cap = need;
-        z.next_out = buf + have;
-        z.avail_out = (uInt)(cap - have);
+        if (z.avail_in == 0 && in_pos < (size_t)in.len) {
+            size_t left = (size_t)in.len - in_pos;
+            z.next_in = in.data + in_pos;
+            z.avail_in = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)left;
+        }
     }
-    size_t have = (size_t)z.total_out;
+    if (have > (size_t)max_out) { free(buf); inflateEnd(&z); return out; }
     out.len = (int64_t)have;
     out.data = (uint8_t*)mfl_alloc(out.len ? out.len : 1);
     if (out.len) memcpy(out.data, buf, (size_t)out.len);
     free(buf);
     inflateEnd(&z);
     return out;
+}
+
+/* zlib-decompress a raw zlib stream. Returns the uncompressed bytes, or empty
+   bytes on any error (invalid data, wrong format, allocation failure). */
+static mfl_bytes mfl_zlib_decompress(mfl_bytes in) {
+    return mfl_zlib_inflate(in, 15, -1);
+}
+
+/* deflate-decompress a RAW deflate stream (no zlib header/Adler trailer — the
+   zip method-8 payload inside .xlsx/.ods/.docx entries), bounded to max_out
+   bytes of output. Returns empty bytes on error, on a non-positive bound, or
+   if the stream expands past the bound; pass the uncompressed size from the
+   zip directory as max_out. */
+static mfl_bytes mfl_zlib_deflate_decompress(mfl_bytes in, int64_t max_out) {
+    mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
+    if (max_out <= 0) return out;
+    return mfl_zlib_inflate(in, -15, max_out);
+}
+
+/* deflate-compress data as a RAW deflate stream (windowBits -15, no zlib
+   wrapper) at the given level — the bytes a zip method-8 entry stores. */
+static mfl_bytes mfl_zlib_deflate_compress(mfl_bytes in, int64_t level) {
+    return mfl_zlib_deflate_w(in, -15, level);
+}
+
+/* CRC-32 (the IEEE polynomial zip/gzip use for entry checksums) of a bytes
+   value, returned as an int in 0..4294967295. */
+static int64_t mfl_zlib_crc32(mfl_bytes in) {
+    uLong crc = crc32(0L, Z_NULL, 0);
+    size_t off = 0, n = (size_t)in.len;
+    while (off < n) {
+        size_t left = n - off;
+        uInt chunk = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)left;
+        crc = crc32(crc, in.data + off, chunk);
+        off += chunk;
+    }
+    return (int64_t)(uint32_t)crc;
 }
 `
 
@@ -5888,7 +6890,7 @@ static SSL* mfl_tls_dial_e(const char* host, int port, const char** stage) {
     hints.ai_socktype = SOCK_STREAM;
     char ports[16];
     snprintf(ports, sizeof(ports), "%d", port);
-    if (getaddrinfo(host, ports, &hints, &res) != 0) { if (stage) *stage = "dns"; return NULL; }
+    if (mfl_getaddrinfo(host, ports, &hints, &res) != 0) { if (stage) *stage = "dns"; return NULL; }
     int fd = -1;
     for (struct addrinfo* a = res; a; a = a->ai_next) {
         fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
@@ -5897,7 +6899,7 @@ static SSL* mfl_tls_dial_e(const char* host, int port, const char** stage) {
         MFL_CLOSESOCK(fd);
         fd = -1;
     }
-    freeaddrinfo(res);
+    mfl_freeaddrinfo(res);
     if (fd < 0) { if (stage) *stage = "connect"; return NULL; }
     SSL* ssl = mfl_tls_handshake_client(fd, host, stage);
     if (!ssl) { MFL_CLOSESOCK(fd); return NULL; } /* dial owns fd: close it on handshake failure */
@@ -6068,7 +7070,7 @@ static int mfl_tcp_dial_e(const char* host, int port, const char** stage, long l
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     char ps[16]; snprintf(ps, sizeof(ps), "%d", port);
-    if (getaddrinfo(host, ps, &hints, &res) != 0) { if (stage) *stage = "dns"; return -1; }
+    if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (stage) *stage = "dns"; return -1; }
     int fd = -1, timedout = 0;
     for (rp = res; rp; rp = rp->ai_next) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
@@ -6078,7 +7080,7 @@ static int mfl_tcp_dial_e(const char* host, int port, const char** stage, long l
         timedout = ms > 0 && MFL_HTTP_TIMED_OUT();
         MFL_CLOSESOCK(fd); fd = -1;
     }
-    freeaddrinfo(res);
+    mfl_freeaddrinfo(res);
     if (fd < 0 && stage) *stage = timedout ? "timeout" : "connect";
     return fd;
 }
@@ -8448,6 +9450,7 @@ func (g *cgen) program(p *Program) (string, error) {
 		// socket portability shims: needed by any socket runtime (net, TLS, WSS, WS)
 		if portableBase || g.usesNet || g.usesTLS || g.usesWSS || g.usesWS {
 			out.WriteString(sockCompatRuntime)
+			out.WriteString(resolverRuntime)
 			out.WriteByte('\n')
 		}
 		if portableBase || g.usesNet || g.usesWS {
@@ -9225,6 +10228,10 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_mmap_file", "mfl_mmap_result", []string{"ptr", "len"}, false, true
 	case "stat":
 		return "mfl_stat", "mfl_stat_result", []string{"kind", "size", "mtime"}, false, true
+	case "sock_read":
+		return "mfl_sock_read", "mfl_sock_read_result", []string{"data", "err"}, false, true
+	case "dial_timeout":
+		return "mfl_dial_timeout", "mfl_dial_timeout_result", []string{"fd", "err"}, false, true
 	case "udp_recvfrom":
 		return "mfl_udp_recvfrom", "mfl_udp_result", []string{"data", "addr", "port"}, false, true
 	case "rsa_generate":
@@ -9420,6 +10427,12 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				}
 				if strings.HasPrefix(cfn, "mfl_crypto_") {
 					g.usesCrypto = true
+				}
+				// a socket program may use nothing else: wasm/windows emit the
+				// net runtime only on demand
+				switch call.Callee {
+				case "sock_read", "dial_timeout", "udp_recvfrom":
+					g.usesNet = true
 				}
 				args := make([]string, len(call.Args))
 				for i, a := range call.Args {
@@ -10168,6 +11181,12 @@ func (g *cgen) binaryCombine(ex *Binary, l, r string) string {
 			return fmt.Sprintf("(mfl_strcmp(%s, %s) %s 0)", l, r, ex.Op)
 		}
 	}
+	switch ex.Op {
+	case "<<":
+		return fmt.Sprintf("mfl_shl(%s, %s)", l, r)
+	case ">>":
+		return fmt.Sprintf("mfl_shr(%s, %s)", l, r)
+	}
 	// --safe: checked integer arithmetic (overflow) and division (by zero)
 	if g.safe && g.c.NodeKind(g.curFn, ex) == KInt {
 		switch ex.Op {
@@ -10295,6 +11314,40 @@ func (g *cgen) stringZeroInits(typeStr string) []string {
 	return inits
 }
 
+// mapZeroFills returns C statements giving every still-NULL map reachable
+// through struct fields of lv an empty map. A parsed struct whose input lacks a
+// map field would otherwise hold NULL, and len()/json() segfault on it (#791).
+// It runs after parsing: seeding before would leak a map on the main arena each
+// time the input does supply the field.
+func (g *cgen) mapZeroFills(typeStr, lv string) (string, error) {
+	td, ok := g.c.StructTypes()[typeStr]
+	if !ok {
+		return "", nil
+	}
+	var b strings.Builder
+	for _, f := range td.Fields {
+		path := lv + ".f_" + f.Name
+		if strings.HasPrefix(f.Type, "map[") {
+			kt, vt, err := splitMapType(f.Type)
+			if err != nil {
+				return "", err
+			}
+			keyIsStr := 0
+			if kt == "string" {
+				keyIsStr = 1
+			}
+			fmt.Fprintf(&b, "if (!%s) %s = mfl_make_map(%d, sizeof(%s)); ", path, path, keyIsStr, cTypeName(vt))
+		} else {
+			sub, err := g.mapZeroFills(f.Type, path)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(sub)
+		}
+	}
+	return b.String(), nil
+}
+
 // structLit emits a C compound literal: (mfl_Point){ .f_x = (1), .f_y = (2) }
 // for keyed literals, or positional (mfl_Point){ (1), (2) }. Omitted keyed fields
 // are zero-filled, with string fields explicitly "" (not NULL) per stringZeroInits.
@@ -10405,31 +11458,32 @@ func (g *cgen) chanNeedsJSON(typeStr string) bool {
 // a use-after-free. Scalars and channels carry no arena payload by value and
 // pass through unchanged, as does anything assigned on the main arena (the
 // emitted check is one comparison). String-bearing values use the same
-// offset table as channel freeze/thaw; slice/map values go through the JSON
-// round-trip with the arena switched to mfl_main_arena for the parse, which
-// also lands map entries in malloc (m->ar == 0) so later goroutine writes
-// stay stable.
+// offset table as channel freeze/thaw; slice/map values go through a typed
+// deep copy (promoteCopier, #783) with the arena switched to mfl_main_arena —
+// replacing the JSON round-trip, which cost ~9x the data size in transient
+// allocations. Maps still land in malloc (m->ar == 0 under the main arena) so
+// later goroutine writes stay stable.
 func (g *cgen) promoteGlobal(typeStr, e string) (string, error) {
 	if typeStr == "" {
 		return e, nil
 	}
 	if g.chanNeedsJSON(typeStr) {
-		ser, err := g.jsonSerializer(typeStr)
+		cp, err := g.promoteCopier(typeStr)
 		if err != nil {
 			return "", err
 		}
-		des, err := g.jsonParser(typeStr)
-		if err != nil {
-			return "", err
+		if cp == "" {
+			// unreachable: chanNeedsJSON types always get a copier — but a
+			// silent pass-through here would leave the global dangling
+			return "", fmt.Errorf("copy: cannot promote a value of type %q", typeStr)
 		}
 		id := g.tmpID
 		g.tmpID++
 		ids := fmt.Sprint(id)
-		return fmt.Sprintf("({ %s _pg%s = %s; if (mfl_arena_cur != NULL && mfl_arena_cur != &mfl_main_arena) { char* _pj%s = %s(_pg%s); const char* _pp%s = _pj%s; mfl_arena* _pa%s = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _pg%s = %s(&_pp%s); mfl_arena_cur = _pa%s; } _pg%s; })",
+		return fmt.Sprintf("({ %s _pg%s = %s; if (mfl_arena_cur != NULL && mfl_arena_cur != &mfl_main_arena) { mfl_arena* _pa%s = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _pg%s = %s(_pg%s); mfl_arena_cur = _pa%s; } _pg%s; })",
 			cTypeName(typeStr), ids, e,
-			ids, ser, ids,
-			ids, ids, ids,
-			ids, des, ids,
+			ids,
+			ids, cp, ids,
 			ids, ids), nil
 	}
 	offs := g.chanStrOffsets(typeStr, "")
@@ -10651,6 +11705,137 @@ func (g *cgen) deepCopier(typeStr string) (string, error) {
 	return name, nil
 }
 
+// promoteCopier ensures a C function exists that returns a value of the given
+// MFL type with every arena-backed payload re-allocated in the CURRENT arena,
+// and returns that function's name. promoteGlobal switches mfl_arena_cur to
+// mfl_main_arena around the call, so "current" is the main arena — the typed
+// replacement for the JSON serialize/parse round-trip (#783), which cost ~9x
+// the data size in transient allocations (a 50 MB []int added ~444 MB).
+//
+// Same shape as deepCopier — slices, maps and structs are rebuilt; scalars
+// pass through — with one deliberate difference: strings and bytes ARE copied
+// (mfl_dup / a memcpy into the arena), because a global must not keep pointers
+// into an arena that will be reclaimed. Channels and func values pass through
+// too: promoting stores the SAME handle in longer-lived global storage — a
+// channel is a malloc'd mfl_chan (mfl_make_chan), a closure's environment is
+// heap-allocated — so there is no arena payload to rebuild and no second
+// handle for copy()'s refusal to guard against.
+func (g *cgen) promoteCopier(typeStr string) (string, error) {
+	if name, ok := g.pcopyMemo[typeStr]; ok {
+		return name, nil
+	}
+	switch typeStr {
+	case "int", "float", "bool", "func", "":
+		// nothing arena-backed to rebuild
+		return "", nil
+	case "string":
+		name := fmt.Sprintf("mfl_pcopy_v%d", g.pcopyID)
+		g.pcopyID++
+		g.pcopyMemo[typeStr] = name
+		fmt.Fprintf(&g.copyProtos, "static char* %s(char* v);\n", name)
+		fmt.Fprintf(&g.copyFns, "static char* %s(char* v) {\n    return v ? mfl_dup(v) : NULL;\n}\n", name)
+		return name, nil
+	case "bytes":
+		name := fmt.Sprintf("mfl_pcopy_v%d", g.pcopyID)
+		g.pcopyID++
+		g.pcopyMemo[typeStr] = name
+		fmt.Fprintf(&g.copyProtos, "static mfl_bytes %s(mfl_bytes v);\n", name)
+		fmt.Fprintf(&g.copyFns, "static mfl_bytes %s(mfl_bytes v) {\n    mfl_bytes r = v;\n    r.data = (uint8_t*)mfl_alloc(v.len ? (size_t)v.len : 1);\n    if (v.len) memcpy(r.data, v.data, (size_t)v.len);\n    return r;\n}\n", name)
+		return name, nil
+	}
+	if strings.HasPrefix(typeStr, "chan ") {
+		return "", nil
+	}
+	if strings.HasPrefix(typeStr, "func") {
+		return "", fmt.Errorf("copy: a function value captures its environment by reference; copying it would not copy what it captured")
+	}
+	name := fmt.Sprintf("mfl_pcopy_v%d", g.pcopyID)
+	g.pcopyID++
+	g.pcopyMemo[typeStr] = name // reserve before recursion
+	ct := cTypeName(typeStr)
+	// A PROTOTYPE, BECAUSE TYPES RECURSE — same hazard copyProtos solves for
+	// deepCopier (#639): a struct with a []Self field references the copier
+	// reserved-but-not-yet-emitted.
+	fmt.Fprintf(&g.copyProtos, "static %s %s(%s v);\n", ct, name, ct)
+	var body string
+
+	switch {
+	case strings.HasPrefix(typeStr, "[]"):
+		elem := typeStr[2:]
+		ep, err := g.promoteCopier(elem)
+		if err != nil {
+			return "", err
+		}
+		ect := cTypeName(elem)
+		inner := ""
+		if ep != "" {
+			inner = fmt.Sprintf("\n        ((%s*)r.data)[i] = %s(((%s*)r.data)[i]);", ect, ep, ect)
+		}
+		// A fresh buffer of exactly len elements, allocated in the current
+		// (main) arena — same reasoning as deepCopier: carried-over capacity
+		// would hand the copy a slice append() could grow into shared memory.
+		body = fmt.Sprintf(`mfl_slice r = v;
+    if (v.len > 0) {
+        r.data = mfl_alloc((size_t)(v.len * (int64_t)sizeof(%s)));
+        memcpy(r.data, v.data, (size_t)(v.len * (int64_t)sizeof(%s)));
+        r.cap = v.len;
+    } else {
+        r.data = NULL; r.cap = 0;
+    }
+    for (int64_t i = 0; i < r.len; i++) {(void)i;%s}
+    return r;`, ect, ect, inner)
+	case strings.HasPrefix(typeStr, "map["):
+		_, vt, err := splitMapType(typeStr)
+		if err != nil {
+			return "", err
+		}
+		vp, err := g.promoteCopier(vt)
+		if err != nil {
+			return "", err
+		}
+		vct := cTypeName(vt)
+		deep := ""
+		if vp != "" {
+			deep = fmt.Sprintf("            _val = %s(_val);\n", vp)
+		}
+		// Walk the source buckets directly: mfl_map_keys would allocate its
+		// result slice in the (main) arena — never reclaimed — leaving
+		// O(entries) permanent garbage, the cost this copier exists to avoid.
+		// mfl_map_set memcpy's key and value, so pointers into the source
+		// arena are only read while it is still alive.
+		body = fmt.Sprintf(`mfl_map* m = mfl_make_map(v->sk, sizeof(%s));
+    for (int64_t _b = 0; _b < v->nb; _b++) {
+        for (mfl_ment* _e = v->buckets[_b]; _e; _e = _e->next) {
+            %s _val = *(%s*)_e->val;
+%s            mfl_map_set(m, _e->ik, _e->sk, &_val);
+        }
+    }
+    return m;`, vct, vct, vct, deep)
+	default:
+		td, ok := g.c.StructTypes()[typeStr]
+		if !ok {
+			return "", fmt.Errorf("copy: cannot copy a value of type %q", typeStr)
+		}
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("%s r = v;\n", ct))
+		for _, f := range td.Fields {
+			fp, err := g.promoteCopier(f.Type)
+			if err != nil {
+				return "", err
+			}
+			if fp == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "    r.f_%s = %s(v.f_%s);\n", f.Name, fp, f.Name)
+		}
+		b.WriteString("    return r;")
+		body = b.String()
+	}
+
+	fmt.Fprintf(&g.copyFns, "static %s %s(%s v) {\n    %s\n}\n", ct, name, ct, body)
+	return name, nil
+}
+
 func (g *cgen) jsonSerializer(typeStr string) (string, error) {
 	if name, ok := g.jsonMemo[typeStr]; ok {
 		return name, nil
@@ -10669,7 +11854,7 @@ func (g *cgen) jsonSerializer(typeStr string) (string, error) {
 	case typeStr == "int":
 		body = "return mfl_str_i(v);"
 	case typeStr == "float":
-		body = "return mfl_str_d(v);"
+		body = "return mfl_json_d(v);"
 	case typeStr == "bool":
 		body = `return mfl_dup(v ? "true" : "false");`
 	case typeStr == "string":
@@ -10840,13 +12025,21 @@ func (g *cgen) jsonParser(typeStr string) (string, error) {
 		} else {
 			fmt.Fprintf(&b, "%s out = {0};\n", ct)
 		}
-		b.WriteString(`    if (mfl_js_null(p)) return out;
-    mfl_js_ws(p);
+		fills, err := g.mapZeroFills(typeStr, "out")
+		if err != nil {
+			return "", err
+		}
+		early := "return out;"
+		if fills != "" {
+			early = "{ " + fills + "return out; }"
+		}
+		b.WriteString("    if (mfl_js_null(p)) " + early + "\n")
+		b.WriteString(`    mfl_js_ws(p);
     if (**p == '{') {
         (*p)++; mfl_js_ws(p);
         if (**p != '}') {
             while (1) {
-                char* _k = mfl_js_str(p); mfl_js_ws(p); if (**p == ':') (*p)++;
+                char _kb[64]; const char* _k = mfl_js_key(p, _kb, sizeof _kb); mfl_js_ws(p); if (**p == ':') (*p)++;
 `)
 		for i, f := range td.Fields {
 			fp, err := g.jsonParser(f.Type)
@@ -10866,7 +12059,11 @@ func (g *cgen) jsonParser(typeStr string) (string, error) {
         }
         mfl_js_ws(p); if (**p == '}') (*p)++;
     }
-    return out;`)
+`)
+		if fills != "" {
+			b.WriteString("    " + fills + "\n")
+		}
+		b.WriteString(`    return out;`)
 		body = b.String()
 	}
 
@@ -11012,6 +12209,15 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "zlib_decompress":
 		g.usesZlib = true
 		return fmt.Sprintf("mfl_zlib_decompress(%s)", args[0]), nil
+	case "deflate_compress":
+		g.usesZlib = true
+		return fmt.Sprintf("mfl_zlib_deflate_compress(%s, %s)", args[0], args[1]), nil
+	case "deflate_decompress":
+		g.usesZlib = true
+		return fmt.Sprintf("mfl_zlib_deflate_decompress(%s, %s)", args[0], args[1]), nil
+	case "crc32":
+		g.usesZlib = true
+		return fmt.Sprintf("mfl_zlib_crc32(%s)", args[0]), nil
 	case "rand_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_rand(%s)", args[0]), nil
@@ -11286,6 +12492,14 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("((double)(%s))", args[0]), nil
 	case "f64_bits":
 		return fmt.Sprintf("mfl_f64_bits((double)(%s))", args[0]), nil
+	case "ult", "umulh":
+		return fmt.Sprintf("mfl_%s(%s, %s)", ex.Callee, args[0], args[1]), nil
+	case "udiv", "urem":
+		suffix := ""
+		if g.safe {
+			suffix = "_chk"
+		}
+		return fmt.Sprintf("mfl_%s%s(%s, %s)", ex.Callee, suffix, args[0], args[1]), nil
 	case "ushr":
 		return fmt.Sprintf("mfl_ushr(%s, %s)", args[0], args[1]), nil
 	case "f64_from_bits":
@@ -11391,6 +12605,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_silu_f32(%s, %s)", args[0], args[1]), nil
 	case "ocl_init":
 		return "mfl_ocl_init_wrapper()", nil
+	case "ptr_bytes":
+		return fmt.Sprintf("mfl_ptr_bytes(%s, %s)", args[0], args[1]), nil
 	case "ptr_str":
 		return fmt.Sprintf("mfl_ptr_str(%s)", args[0]), nil
 	case "dial":
@@ -11408,6 +12624,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "peer_addr":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_peer_addr(%s)", args[0]), nil
+	case "sock_shutdown":
+		g.usesNet = true
+		return fmt.Sprintf("mfl_sock_shutdown(%s, %s)", args[0], args[1]), nil
 	case "socket_timeout":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_socket_timeout(%s, %s)", args[0], args[1]), nil
@@ -11436,6 +12655,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		g.usesNet = true
 		return fmt.Sprintf("mfl_close(%s)", args[0]), nil
 	case "chan_free":
+		if g.safe {
+			return fmt.Sprintf("mfl_chan_free_chk(%s)", args[0]), nil
+		}
 		return fmt.Sprintf("mfl_chan_free(%s)", args[0]), nil
 	case "input":
 		return "mfl_input()", nil

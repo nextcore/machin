@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.146.3-2
+Version 0.149.0-1
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
@@ -98,7 +98,8 @@ The decoded text of a declaration is tokenized as follows.
   literal carrying an exponent is a float even without a `.` (`1e3`). Underscores
   are likewise allowed as separators between digits in either the mantissa or the
   exponent (`3_000.5`, `1_000e1_0`).
-- **String literals.** `"..."` with escapes `\n \t \r \" \\`. No `\uXXXX`
+- **String literals.** `"..."` with escapes `\n \t \r \" \\`. Any other escape
+  (`\x41`, `\0`, ...) is a lex error. No `\uXXXX`
   escape form — embed non-ASCII as raw UTF-8 bytes in the source file instead
   (a tool generating `.src`/`.mfl` text should emit real UTF-8, not escape it —
   e.g. Python's `json.dumps(..., ensure_ascii=False)`).
@@ -239,6 +240,8 @@ startup (before `main`; at `_initialize` for a wasm reactor).
   `||` · `&&` · `== != < <= > >=` · `+ - | ^` · `* / % << >> &` · unary `- ! ^ <-`.
 - **Bitwise** `& | ^ << >>` (and unary `^`, complement) are **`int`-only** —
   Go semantics and precedence (`<< >> &` bind like `* / %`; `| ^` like `+ -`).
+  A shift count outside 0..63 is defined: `<<` gives 0 and `>>` gives the sign
+  fill (0 or -1). A negative count counts as out of range (Go panics instead).
 - **Arithmetic** `+ - * / %`: numeric operands. `/` of two `int` is integer
   division; `%` is `int`-only. A flexible numeric **literal** promotes to `float`
   on contact (`3.0 + 2`), but a **concrete** `int` — a function return, `byte_at`,
@@ -307,11 +310,14 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `parse_float` | `(string) -> float` | parse a float (0 if not numeric) |
 | `f64_bits` | `(float) -> int` | reinterpret a `float`'s IEEE-754 bits as an `int` (for byte serialization) |
 | `f64_from_bits` | `(int) -> float` | the inverse: an `int` bit pattern → `float` |
+| `ult` | `(int, int) -> bool` | unsigned `a < b` |
+| `udiv`, `urem` | `(int, int) -> int` | unsigned `/` and `%`; a zero divisor behaves as for `/` and `%` (`--safe` panics) |
+| `umulh` | `(int, int) -> int` | high 64 bits of the unsigned 128-bit product |
 | `ushr` | `(int, int) -> int` | logical (zero-filling) right shift (`>>` is arithmetic); a count outside 0..63 gives 0 |
 | `exit` | `(int) -> ` | terminate the process with a status code |
 | `flush` | `() -> ` | flush buffered stdout (for prompt output through a pipe) |
 | `arena_reset` | `() -> int` | free the current goroutine's value-arena in place (keeps a long-running single-actor server's RSS flat); unchecked — caller asserts no arena value is still reachable (§13) |
-| `raw_mode` | `(int) -> int` | put the terminal in cbreak/no-echo mode (`1`) or restore it (`0`); pair them and restore before exit (TUIs/games) |
+| `raw_mode` | `(int) -> int` | put the terminal in cbreak/no-echo mode (`1`), the same with signal keys off so Ctrl-C arrives as a byte (`2`), or restore it (`0`); also restored on exit and on SIGINT/SIGTERM/SIGHUP/SIGQUIT, not on SIGKILL (TUIs/games) |
 | `read_key` | `() -> string` | non-blocking single-key read: a 1-char string, or `""` if no key is waiting (needs `raw_mode` for live input) |
 | `read_file` | `(string) -> string` | read a whole file ("" on error) |
 | `write_file` | `(string, string) -> int` | write a file (bytes written; -1 on error) |
@@ -327,7 +333,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `has`, `delete` | `(map, K) -> bool` / `-> ` | membership / removal |
 | `keys` | `(map[K]V) -> []K` | a map's keys |
 | `copy` | `(T) -> T` | a value sharing no backing storage with its argument. Slices, maps and structs are rebuilt recursively; scalars and strings are returned as they are (strings are immutable, so a shared pointer is indistinguishable from a private one). A channel or a function value is refused, because a copy of either would be an alias. **The opt-out from §4.2.** |
-| `json` | `(any) -> string` | serialize to JSON |
+| `json` | `(any) -> string` | serialize to JSON; a float is written with the fewest digits that read back as the same value (`str` keeps 6 significant digits) |
 | `parse` | `(string, T{}) -> T` | parse JSON into `T`'s type (witness) |
 | `json_valid` | `(string) -> bool` | strict RFC 8259 check of the whole string: one value, no trailing data, valid UTF-8, nesting ≤ 512. `parse` never fails and `json_get` only scans as far as its path, so check untrusted input with this first. Syntax only, not field types. |
 | `json_get` | `(string, string) -> (string, string)` | value at a jq-style path → `(value, err)`; `value` is raw JSON text, `err` is `""`/`"notfound"`/`"path"`/`"parse"`. Multi-assign only. |
@@ -353,6 +359,9 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `read_bytes_exact` | `(int, int) -> bytes` | exactly n bytes from an fd; empty if it ends, errors or times out first |
 | `zlib_compress` | `(bytes, int) -> bytes` | zlib-compress raw bytes at the given level (`0`-`9`, `-1` for default `6`); links `-lz` only when used |
 | `zlib_decompress` | `(bytes) -> bytes` | zlib-decompress a raw zlib stream back to raw bytes; empty `bytes` on an invalid stream |
+| `deflate_compress` | `(bytes, int) -> bytes` | raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at the given level; the payload a zip entry stores |
+| `deflate_decompress` | `(bytes, int) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries) bounded to the given max output size in bytes — pass the uncompressed size from the zip directory; empty `bytes` on an invalid stream or if the output would exceed the bound |
+| `crc32` | `(bytes) -> int` | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` as an `int` in `0`–`4294967295` |
 | `rand_bytes` | `(int) -> bytes` | `n` cryptographically-random bytes (CSPRNG) |
 | `sha256_bytes` | `(bytes) -> bytes` | SHA-256 of binary → 32-byte digest (binary-safe) |
 | `hmac_sha256_bytes` | `(bytes, bytes) -> bytes` | HMAC-SHA256(key, msg) → 32 bytes |
@@ -392,6 +401,9 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `sleep` | `(int) -> ` | pause (milliseconds) |
 | `dial` | `(string, int) -> int` | connect to host:port; an fd, or -1 on failure |
 | `peer_addr` | `(int) -> string` | the remote address of a connected socket fd |
+| `sock_read` | `(int) -> (bytes, string)` | one read of up to 64 KiB: the data with `""`, or empty with `"eof"` (orderly close, or reading was shut down), `"timeout"` (`socket_timeout` expired; Windows reports a dropped connection with the same code, so there it does not prove the connection is alive), `"reset"` (connection reset by peer) or `"error"`. `read_bytes` returns empty for all of these. Multi-assign only. In a long-lived goroutine wrap each read in `arena { }`: each read keeps its 64 KiB buffer until the goroutine ends |
+| `sock_shutdown` | `(int, string) -> int` | shut down `"read"`, `"write"` or `"both"` directions of a socket; `0` ok, `-1` error (including any other value). `"write"` gives the peer end of stream while reading still works. On Linux, shutting down reading also wakes a read blocked in another goroutine; on Windows `"read"` did not, so set `socket_timeout` there. The fd still needs `close` |
+| `dial_timeout` | `(string, int, int) -> (int, string)` | `dial` with a limit in milliseconds: `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. One budget covers all resolved addresses; it bounds the connect, not name resolution; `ms <= 0` adds no limit. The fd is blocking. Multi-assign only |
 | `socket_timeout` | `(int, int) -> int` | set a read/write timeout (milliseconds) on a socket fd |
 | `udp_socket` | `(int) -> int` | bind a UDP socket to a port (`0` = an ephemeral port); an fd, or -1 on failure. Shares `close`/`socket_timeout` with a TCP fd, but not `read`/`write` — a datagram socket has no fixed peer to answer |
 | `udp_sendto` | `(int, string, int, bytes) -> int` | send one datagram to host:port; bytes sent, or -1. All-or-nothing — no partial-send loop, unlike `write_bytes` |
@@ -399,7 +411,7 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `listen`, `accept` | `(int) -> int` | open / accept on a TCP socket; `listen` returns `-1` if the port cannot be bound |
 | `read`, `write` | `(int[, string]) -> string\|int` | socket/fd I/O — concurrent `write`/`write_bytes` calls on one fd run one at a time, so their bytes never interleave; `read` is one `read(2)` of up to 65535 bytes, not a whole message; loop `read_bytes` (NUL-safe) to reassemble a complete request (see `framework/machweb.src`'s `read_request_bytes`, and issue #91) |
 | `close` | `(int\|chan) -> ` | close a socket/fd, or a channel (dispatched by argument) |
-| `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. Double free panics unless a new channel reused the address (then the new one is freed); freeing under a blocked plain receive panics, under a `select` it is not detected; any later use is unchecked (like `free`) |
+| `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. Double free panics unless a new channel reused the address (then the new one is freed); freeing under a blocked plain receive panics, under a `select` it is not detected; any later use is unchecked (like `free`). A `--safe` build keeps the freed header (leaking it) and panics on any later use or second free, `select` included |
 | `https_get` | `(string) -> string` | HTTPS GET over TLS; response body ("" on error) |
 | `https_post` | `(string, string) -> string` | HTTPS POST (JSON body) over TLS; response body |
 | `http_get` | `(string) -> (int, string, string)` | GET (plain `http://` or `https://`) returning `(status, body, err)`; `err==""` ⇒ a complete response, else status 0, body "" and a reason (§8.1). Multi-assign only. |
@@ -740,6 +752,11 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   Machine-specific paths belong on the command line instead, so the source stays
   portable: `machin build --cflags "-I<dir>" --ldflags "-L<dir>"` (repeatable;
   values split on spaces; `CFLAGS`/`LDFLAGS` environment variables are not read).
+  A glibc `--static` binary resolves hostnames itself, without NSS (`/etc/hosts`,
+  then A/AAAA over UDP to the `resolv.conf` servers, honouring `search` and
+  `ndots`), since glibc's static `getaddrinfo` loads the host's libraries and can
+  crash on another glibc version. It has no mDNS, `nsswitch.conf` or TCP fallback
+  for truncated answers. Extern code that calls NSS functions is still affected.
   `--static-link <name>` links `lib<name>.a` in place of `-l<name>` for a library
   the program links, searching the `-L` directories and then the compiler's own
   path, and fails if no archive is found. These apply to native builds only.
@@ -782,7 +799,7 @@ structs to hand to a foreign function: `alloc(n) -> int` (n **zeroed** bytes),
 `free(p)`, `poke_f32`/`poke_f64`/`poke_i8`/`poke_i16`/`poke_i32`/`poke_i64`/
 `poke_u8`/`poke_u16`/`poke_u32`/`poke_u64`/`poke_ptr(p, byteOffset, v)`,
 `peek_f32`/`peek_f64`/`peek_i8`/`peek_i16`/`peek_i32`/`peek_i64`/
-`peek_u8`/`peek_u16`/`peek_u32`/`peek_u64`/`peek_ptr(p, byteOffset)`, and `ptr_str(p) -> string` (read a
+`peek_u8`/`peek_u16`/`peek_u32`/`peek_u64`/`peek_ptr(p, byteOffset)`, and `ptr_bytes(p, n) -> bytes` (copy `n` bytes, NULs included), `ptr_str(p) -> string` (read a
 NUL-terminated C string at `p`). The pattern for a GPU mesh: `poke` the
 vertex/colour arrays and a `Mesh` struct into `alloc`'d memory, `UploadMesh(p, ...)`
 (a `ptr` param — `void*` converts to `Mesh*`, and the call writes the VAO/VBO ids
