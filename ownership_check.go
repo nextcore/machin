@@ -123,6 +123,20 @@ func analyzeFuncOwnership(fn *FuncDecl, c *Checker) (*LivenessInfo, []OwnershipD
 						escaped[rv] = true
 					}
 				}
+			} else if mas, ok := stmt.(*MultiAssign); ok {
+				hasGlobal := false
+				for _, n := range mas.Names {
+					if globalSet[n] {
+						hasGlobal = true
+						break
+					}
+				}
+				if hasGlobal {
+					vReads := collectReadIdents(mas)
+					for rv := range vReads {
+						escaped[rv] = true
+					}
+				}
 			}
 			// b) Return statement: values returned escape the function scope
 			if ret, ok := stmt.(*ReturnStmt); ok {
@@ -242,6 +256,13 @@ func isLocalVariable(fn *FuncDecl, name string) bool {
 					found = true
 					return
 				}
+			case *MultiAssign:
+				for _, n := range s.Names {
+					if n == name {
+						found = true
+						return
+					}
+				}
 			case *IfStmt:
 				checkStmts(s.Then)
 				checkStmts(s.Else)
@@ -274,6 +295,14 @@ func collectReadIdents(stmt Stmt) map[string]bool {
 				reads[id.Name] = true
 			}
 		})
+	case *MultiAssign:
+		for _, rhs := range s.Rhs {
+			visitExpr(rhs, func(e Expr) {
+				if id, ok := e.(*Ident); ok {
+					reads[id.Name] = true
+				}
+			})
+		}
 	case *ReturnStmt:
 		for _, x := range s.Vals {
 			visitExpr(x, func(e Expr) {
@@ -340,6 +369,10 @@ func walkExprs(stmt Stmt, fn func(Expr)) {
 		visitExpr(s.X, fn)
 	case *AssignStmt:
 		visitExpr(s.Val, fn)
+	case *MultiAssign:
+		for _, rhs := range s.Rhs {
+			visitExpr(rhs, fn)
+		}
 	case *ReturnStmt:
 		for _, x := range s.Vals {
 			visitExpr(x, fn)
