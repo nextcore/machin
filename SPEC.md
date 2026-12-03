@@ -360,7 +360,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `zlib_compress` | `(bytes, int) -> bytes` | zlib-compress raw bytes at the given level (`0`-`9`, `-1` for default `6`); links `-lz` only when used |
 | `zlib_decompress` | `(bytes) -> bytes` | zlib-decompress a raw zlib stream back to raw bytes; empty `bytes` on an invalid stream |
 | `deflate_compress` | `(bytes, int) -> bytes` | raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at the given level; the payload a zip entry stores |
-| `deflate_decompress` | `(bytes, int) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries) bounded to the given max output size in bytes — pass the uncompressed size from the zip directory; empty `bytes` on an invalid stream or if the output would exceed the bound |
+| `deflate_decompress` | `(bytes[, int]) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries); the optional second arg bounds the output size in bytes — pass the uncompressed size from the zip directory for untrusted archives; empty `bytes` on an invalid stream or if a given bound is exceeded (unbounded without it — trusted input only) |
 | `crc32` | `(bytes) -> int` | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` as an `int` in `0`–`4294967295` |
 | `rand_bytes` | `(int) -> bytes` | `n` cryptographically-random bytes (CSPRNG) |
 | `sha256_bytes` | `(bytes) -> bytes` | SHA-256 of binary → 32-byte digest (binary-safe) |
@@ -412,7 +412,7 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `listen`, `accept` | `(int) -> int` | open / accept on a TCP socket; `listen` returns `-1` if the port cannot be bound |
 | `read`, `write` | `(int[, string]) -> string\|int` | socket/fd I/O — concurrent `write`/`write_bytes` calls on one fd run one at a time, so their bytes never interleave; `read` is one `read(2)` of up to 65535 bytes, not a whole message; loop `read_bytes` (NUL-safe) to reassemble a complete request (see `framework/machweb.src`'s `read_request_bytes`, and issue #91) |
 | `close` | `(int\|chan) -> ` | close a socket/fd, or a channel (dispatched by argument) |
-| `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. Double free panics unless a new channel reused the address (then the new one is freed); freeing under a blocked plain receive panics, under a `select` it is not detected; any later use is unchecked (like `free`). A `--safe` build keeps the freed header (leaking it) and panics on any later use or second free, `select` included |
+| `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. A channel made inside an `arena { }` block is reclaimed automatically at block exit and needs no `chan_free`. Double free panics; freeing under a blocked plain receive or a spinning `select` panics; and while the freed header is quarantined (~1024 later frees) a stale second free or any later use panics too. Past that window the checks are blind (like `free`). A `--safe` build keeps every `chan_free`'d header and never expires the checks (arena-reclaimed channels still use the bounded ring) |
 | `https_get` | `(string) -> string` | HTTPS GET over TLS; response body ("" on error) |
 | `https_post` | `(string, string) -> string` | HTTPS POST (JSON body) over TLS; response body |
 | `http_get` | `(string) -> (int, string, string)` | GET (plain `http://` or `https://`) returning `(status, body, err)`; `err==""` ⇒ a complete response, else status 0, body "" and a reason (§8.1). Multi-assign only. |
@@ -591,7 +591,11 @@ id(42); id("hi"); id(3.14)   // → three native functions
   inside the block escapes it** — a value computed inside and read after the
   block (assigned to an outer variable, returned, sent on a channel) dangles, as
   with a stack frame. Scalars (ints, floats, bools) are not heap-allocated, so
-  accumulating them across the block is always safe.
+  accumulating them across the block is always safe. A `make(chan)` inside the
+  block is reclaimed automatically at block exit (queued messages included) —
+  the escape analysis treats handing a channel to `go`, a channel send, a
+  `select` send, or an outer variable as an ARENA001 escape, since a chan
+  crosses those boundaries as a bare pointer rather than a deep copy.
 - The **`arena_reset()`** builtin frees the current goroutine's value-arena chain
   in place, without ending the goroutine. It is the escape hatch for a
   long-running *single-actor* server that cannot run each request in its own
