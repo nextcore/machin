@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.150.0-3
+
+**Upstream Sync (arena channel reclaim & ARENA001 closure tracking).**
+- Synced upstream commits `5a8de1b`..`428ec0c` (scoped-arena channel reclamation at block exit, `ARENA001` chan-carrying closure capture tracking, and `chan_free` select/stale-free fixes).
+- Fixed `mfl_arena` scoped initialization (`{ .scoped = 1 }`) and `mfl_arena_free_scoped` channel reclamation on chunk-recycling fast path.
+
 ## v0.150.0-2
 
 **HTTP/1.1 Keep-Alive in `machweb`.**

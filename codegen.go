@@ -513,6 +513,7 @@ static void mfl_arena_free(mfl_arena* a) {
 #define MFL_ARENA_TRIM_BYTES (8u * 1024u * 1024u)
 #endif
 static void mfl_arena_free_scoped(mfl_arena* a, mfl_arena* par) {
+    if (a->chans) mfl_chan_arena_reclaim(a);
     size_t had = a->bytes;
     /* Goose optimization: if this scoped arena used exactly one standard chunk and nothing is cached yet, recycle it into parent */
     if (a->head && a->head == a->cur && a->head->cap == MFL_CHUNK_SIZE) {
@@ -10353,7 +10354,7 @@ func (g *cgen) stmt(s Stmt, depth int) error {
 		// on exit and restore the enclosing arena.
 		id := g.arenaID
 		g.arenaID++
-		fmt.Fprintf(&g.buf, "{ mfl_arena _sa%d = {0, 0, 1, 0}; mfl_arena* _sp%d = mfl_arena_cur; mfl_arena_cur = &_sa%d;\n", id, id, id)
+		fmt.Fprintf(&g.buf, "{ mfl_arena _sa%d = { .scoped = 1 }; mfl_arena* _sp%d = mfl_arena_cur; mfl_arena_cur = &_sa%d;\n", id, id, id)
 		g.arenaStack = append(g.arenaStack, id)
 		for _, b := range st.Body {
 			if err := g.stmt(b, depth+1); err != nil {
