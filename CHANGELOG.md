@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.150.0-4
+
+**`machweb` request parsing & response fast-path optimization.**
+- Replaced `split(line, " ")` with zero-allocation `index` + `substr` in `parse_request_bytes`.
+- Added a fast-path for `200 OK` `text/plain` keep-alive responses without cookies in `machweb_handle`.
+
 ## v0.150.0-3
 
 **Upstream Sync (arena channel reclaim & ARENA001 closure tracking).**

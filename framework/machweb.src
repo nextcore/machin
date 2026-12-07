@@ -591,11 +591,19 @@ func parse_request_bytes(raw) (req) {
     hs := bytes_str(head)
     nl := index(hs, "\r\n")
     if nl < 0 { nl = len(hs) }
-    line := substr(hs, 0, nl)
-    parts := split(line, " ")
+    sp1 := index(hs, " ")
     m := ""
     p := "/"
-    if len(parts) >= 2 { m = parts[0]  p = parts[1] }
+    if sp1 >= 0 && sp1 < nl {
+        m = substr(hs, 0, sp1)
+        rest_start := sp1 + 1
+        sp2 := index(substr(hs, rest_start, nl), " ")
+        if sp2 >= 0 {
+            p = substr(hs, rest_start, rest_start + sp2)
+        } else if rest_start < nl {
+            p = substr(hs, rest_start, nl)
+        }
+    }
     req = Request{method: m, path: p, body: bytes_str(bodyb), body_bytes: bodyb, headers: parse_headers(hs)}
 }
 
@@ -661,9 +669,15 @@ func machweb_handle(conn, handler) {
             write_bytes(conn, res.bin)
             nbytes = len(res.bin)
         } else {
-            out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + conn_hdr + res.body
-            write(conn, out)
             nbytes = len(res.body)
+            if len(res.cookies) == 0 && res.status == "200 OK" && res.ctype == "text/plain" && ka == 1 {
+                write(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + str(nbytes) + "\r\nConnection: keep-alive\r\n\r\n" + res.body)
+            } else {
+                ck := ""
+                if len(res.cookies) > 0 { ck = cookie_lines(res) }
+                out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(nbytes) + "\r\n" + ck + conn_hdr + res.body
+                write(conn, out)
+            }
         }
         if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
         if ka == 0 { break }
