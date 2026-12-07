@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.150.0-2
+
+**HTTP/1.1 Keep-Alive in `machweb`.**
+- Added persistent connection support (`Connection: keep-alive` loop + per-request `arena_reset()`) to `machweb_handle` and `machweb_handle_tls` in `framework/machweb.src`, with `TestMachwebKeepAlive` regression test.
+
 ## v0.150.0-1
 
 **Upstream Sync (v0.150.0) with Memory Safety & Tip-Rewind Engine.**

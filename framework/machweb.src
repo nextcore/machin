@@ -606,60 +606,70 @@ func access_log(req, status, bytes_out, ms) {
     w := write(2, line)
 }
 
+func keep_alive_conn(req) (ka) {
+    c := to_lower(header(req, "connection"))
+    if c == "close" { ka = 0 } else { ka = 1 }
+}
+
 func machweb_handle(conn, handler) {
-    started := now_ms()
     if machweb_read_timeout > 0 { t := socket_timeout(conn, machweb_read_timeout) }   // anti slow-loris
-    raw := read_request_bytes(conn)
-    req := parse_request_bytes(raw)
-    req.remote = peer_addr(conn)
-    // reject an over-cap body before dispatching (read_request_bytes stopped buffering it)
-    if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
-        body := "request body exceeds the limit"
-        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
-        write(conn, out)
-        close(conn)
-        if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
-        return
-    }
-    res := handler(req)
-    if res.is_hijack == 1 {
-        // protocol upgrade: hand over the raw socket, write no HTTP response of our own.
-        res.stream(conn)
-        close(conn)
-        return
-    }
-    why := response_refusal(res)
-    if why != "" {
-        log_refusal(why)
-        write(conn, refusal_response())
-        close(conn)
-        if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
-        return
-    }
-    if res.is_stream == 1 {
-        // streaming body: write the headers (no Content-Length), then let the handler
-        // write events over the open socket. X-Accel-Buffering disables nginx buffering.
-        shead := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        write(conn, shead)
-        if machweb_access_log == 1 { access_log(req, res.status + " (stream)", 0, now_ms() - started) }
-        res.stream(conn)
-        close(conn)
-        return
-    }
-    nbytes := 0
-    if res.is_bin == 1 {
-        // binary body: write the headers, then the raw bytes (NUL-safe).
-        head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        write(conn, head)
-        write_bytes(conn, res.bin)
-        nbytes = len(res.bin)
-    } else {
-        out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n" + res.body
-        write(conn, out)
-        nbytes = len(res.body)
+    remote := peer_addr(conn)
+    for {
+        raw := read_request_bytes(conn)
+        if len(raw) == 0 { break }
+        started := now_ms()
+        req := parse_request_bytes(raw)
+        req.remote = remote
+        // reject an over-cap body before dispatching (read_request_bytes stopped buffering it)
+        if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
+            body := "request body exceeds the limit"
+            out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+            write(conn, out)
+            if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
+            break
+        }
+        res := handler(req)
+        if res.is_hijack == 1 {
+            // protocol upgrade: hand over the raw socket, write no HTTP response of our own.
+            res.stream(conn)
+            break
+        }
+        why := response_refusal(res)
+        if why != "" {
+            log_refusal(why)
+            write(conn, refusal_response())
+            if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
+            break
+        }
+        if res.is_stream == 1 {
+            // streaming body: write the headers (no Content-Length), then let the handler
+            // write events over the open socket. X-Accel-Buffering disables nginx buffering.
+            shead := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
+            write(conn, shead)
+            if machweb_access_log == 1 { access_log(req, res.status + " (stream)", 0, now_ms() - started) }
+            res.stream(conn)
+            break
+        }
+        ka := keep_alive_conn(req)
+        conn_hdr := "Connection: close\r\n\r\n"
+        if ka == 1 { conn_hdr = "Connection: keep-alive\r\n\r\n" }
+        nbytes := 0
+        if res.is_bin == 1 {
+            // binary body: write the headers, then the raw bytes (NUL-safe).
+            head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + conn_hdr
+            write(conn, head)
+            write_bytes(conn, res.bin)
+            nbytes = len(res.bin)
+        } else {
+            out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + conn_hdr + res.body
+            write(conn, out)
+            nbytes = len(res.body)
+        }
+        if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
+        if ka == 0 { break }
+        arena_reset()
     }
     close(conn)
-    if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
 }
 
 // serve runs the HTTP server. Each connection is handled in its own goroutine.
@@ -751,49 +761,55 @@ func read_request_bytes_tls(tls) (raw) {
 // read/write (fd is still the raw socket, used only for socket_timeout/peer_addr
 // — TLS framing doesn't change what those mean).
 func machweb_handle_tls(fd, tls, handler) {
-    started := now_ms()
     if machweb_read_timeout > 0 { t := socket_timeout(fd, machweb_read_timeout) }
-    raw := read_request_bytes_tls(tls)
-    req := parse_request_bytes(raw)
-    req.remote = peer_addr(fd)
-    if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
-        body := "request body exceeds the limit"
-        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
-        tls_write(tls, out)
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
-        return
-    }
-    res := handler(req)
-    if res.is_hijack == 1 || res.is_stream == 1 {
-        body := "hijack/stream responses are not yet supported over serve_tls"
-        out := "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
-        tls_write(tls, out)
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, "501 Not Implemented (hijack/stream)", len(body), now_ms() - started) }
-        return
-    }
-    why := response_refusal(res)
-    if why != "" {
-        log_refusal(why)
-        tls_write(tls, refusal_response())
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
-        return
-    }
-    nbytes := 0
-    if res.is_bin == 1 {
-        head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        tls_write(tls, head)
-        tls_write_bytes(tls, res.bin)
-        nbytes = len(res.bin)
-    } else {
-        out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n" + res.body
-        tls_write(tls, out)
-        nbytes = len(res.body)
+    remote := peer_addr(fd)
+    for {
+        raw := read_request_bytes_tls(tls)
+        if len(raw) == 0 { break }
+        started := now_ms()
+        req := parse_request_bytes(raw)
+        req.remote = remote
+        if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
+            body := "request body exceeds the limit"
+            out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+            tls_write(tls, out)
+            if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
+            break
+        }
+        res := handler(req)
+        if res.is_hijack == 1 || res.is_stream == 1 {
+            body := "hijack/stream responses are not yet supported over serve_tls"
+            out := "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+            tls_write(tls, out)
+            if machweb_access_log == 1 { access_log(req, "501 Not Implemented (hijack/stream)", len(body), now_ms() - started) }
+            break
+        }
+        why := response_refusal(res)
+        if why != "" {
+            log_refusal(why)
+            tls_write(tls, refusal_response())
+            if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
+            break
+        }
+        ka := keep_alive_conn(req)
+        conn_hdr := "Connection: close\r\n\r\n"
+        if ka == 1 { conn_hdr = "Connection: keep-alive\r\n\r\n" }
+        nbytes := 0
+        if res.is_bin == 1 {
+            head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + conn_hdr
+            tls_write(tls, head)
+            tls_write_bytes(tls, res.bin)
+            nbytes = len(res.bin)
+        } else {
+            out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + conn_hdr + res.body
+            tls_write(tls, out)
+            nbytes = len(res.body)
+        }
+        if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
+        if ka == 0 { break }
+        arena_reset()
     }
     tls_close(tls)
-    if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
 }
 
 // machweb_accept_tls completes the server-side handshake for one connection,
