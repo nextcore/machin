@@ -28,7 +28,7 @@ var skillDeploy string
 
 // machinVersion is the single version string for the toolchain. Bump it when
 // cutting a release (alongside README badge / SPEC / CHANGELOG).
-const machinVersion = "0.150.0-4"
+const machinVersion = "0.151.0-1"
 
 // ---- the source-of-truth feature catalog ----
 //
@@ -225,7 +225,7 @@ func machinGuide() guideCatalog {
 			{"bool", "true/false"},
 			{"string", "immutable UTF-8 bytes; zero value \"\""},
 			{"bytes", "NUL-safe binary buffer (ptr+len); from bytes()/from_hex(); inspect with len/byte_at/to_hex. For binary protocols & crypto (strings truncate at NUL)"},
-			{"[]T", "slice. make([]T, n) preallocates n ZEROED elements (not n slots of garbage — index straight in); make([]T, len, cap) also reserves capacity, so an append loop never reallocates AT ALL — reach for it whenever you know roughly how many elements you are about to append, since not growing beats the in-place growth of #578. A capacity below the length is raised to the length rather than trusted (a slice whose len exceeds its allocation makes the next index a heap overrun); a negative size clamps to 0. Otherwise append to grow; for i, v := range. T can be a struct, another slice, or `func` (`[]func{}` — a slice of closures, for dispatch tables / effect lists). Slice-range s[lo:hi] / s[lo:] / s[:hi] (lo defaults 0, hi defaults len(s)) ALWAYS returns a fresh COPY, never a view sharing s's backing storage — matches substr's copy semantics on strings and means mutating the result (e.g. via append or index-assign) never affects s. Bounds (0 <= lo <= hi <= len(s)) are checked unconditionally, like s[i] under --safe; a violation panics the same way"},
+			{"[]T", "slice. make([]T, n) preallocates n ZEROED elements (not n slots of garbage — index straight in); make([]T, len, cap) also reserves capacity, so an append loop never reallocates AT ALL — reach for it whenever you know roughly how many elements you are about to append, since not growing beats the in-place growth of #578. A capacity below the length is raised to the length rather than trusted (a slice whose len exceeds its allocation makes the next index a heap overrun); a negative size clamps to 0. Otherwise append to grow; for i, v := range. T can be a struct, another slice, or `func` (`[]func{}` — a slice of closures, for dispatch tables / effect lists). Slice-range s[lo:hi] / s[lo:] / s[:hi] (lo defaults 0, hi defaults len(s)) ALWAYS returns a fresh COPY, never a view sharing s's backing storage — matches substr's copy semantics on strings and means mutating the result (e.g. via append or index-assign) never affects s. Bounds (0 <= lo <= hi <= len(s)) are checked unconditionally, like s[i] under --safe; a violation panics the same way. The same s[lo:hi] / s[lo:] / s[:hi] form works on a string — it IS substr(s, lo, hi), so bounds clamp instead of panicking and the result is a fresh NUL-terminated copy — and on bytes (bytes_sub(b, lo, hi), same clamping). On any other type it is a compile-time error, not broken C (#814)"},
 			{"map[K]V", "K is int or string; make(map[K]V); has/delete/keys"},
 			{"struct", "type T struct { f T ... }; value semantics; T{f: v}"},
 			{"chan T", "make(chan T); ch <- v; <-ch; close; for v := range ch; v, ok := <-ch"},
@@ -252,6 +252,7 @@ func machinGuide() guideCatalog {
 			{"write_file_raw", "(string, int, int) -> int", "write a raw memory region (ptr, nbytes) to a file in one fwrite; for large buffers a bytes value cant hold (e.g. a KV-cache snapshot)", "io"},
 			{"read_file_raw", "(string, int, int) -> int", "read a file into a raw memory region (ptr, nbytes) in one fread; returns bytes read, -1 on open error", "io"},
 			{"remove", "(string) -> int", "delete a file (0 ok; -1 error)", "io"},
+			{"rename", "(string, string) -> int", "move/rename a file (0 ok; -1 error): atomic on one filesystem and replaces an existing target -- the stage-then-swap primitive (write x.tmp, then rename it over x; also swaps a running binary without ETXTBSY). Across filesystems it fails: copy then rename", "io"},
 			{"list_dir", "(string) -> []string", "directory entries (excludes . / ..)", "io"},
 			{"stat", "(string) -> (int, int, int)", "file metadata in ONE syscall -> (kind, size, mtime). MULTI-ASSIGN ONLY: kind, size, mtime := stat(path). kind: 0 missing, 1 file, 2 directory, 3 other; size -1 and mtime 0 when the path cannot be stat'd; mtime is Unix seconds. Follows symlinks (like Go's os.Stat). This is what makes a recursive walk writable: every list_dir() entry may be a subdirectory", "io"},
 			{"is_dir", "(string) -> bool", "true if the path is a directory (follows symlinks); false if missing", "io"},
@@ -359,7 +360,7 @@ func machinGuide() guideCatalog {
 			{"sort", "([]T) -> []T", "ascending sort of an int/float/string slice. Returns a NEW slice — MFL slices share backing storage (b := a aliases, and so does passing one to a function), so sorting in place would silently reorder every alias; this matches slice-range, which also always copies. Stable. An element type with no natural ordering (a struct) is refused at compile time and points you at sort_by", "collection"},
 			{"sort_by", "([]T, func(T, T) bool) -> []T", "like sort but you supply less(a, b): a NEW slice ordered by it. STABLE — elements where neither is less than the other keep their input order, so sorting by one key then another composes the way you expect. The comparator is an ordinary closure and may capture (sort_by(keys(m), func(a, b) { return m[a] > m[b] }) orders keys by their map value)", "collection"},
 			// strings
-			{"substr", "(string, int, int) -> string", "substring [start,end)", "string"},
+			{"substr", "(string, int, int) -> string", "substring [start,end), bounds-clamped — also written s[i:j] on a string", "string"},
 			{"index", "(string, string) -> int", "first index, or -1", "string"},
 			{"contains", "(string, string) -> bool", "substring test", "string"},
 			{"has_prefix", "(string, string) -> bool", "prefix test", "string"},
@@ -398,6 +399,10 @@ func machinGuide() guideCatalog {
 			{"rand_bytes", "(int) -> bytes", "n cryptographically-random bytes (CSPRNG)", "crypto"},
 			{"sha256_bytes", "(bytes) -> bytes", "SHA-256 of binary -> 32-byte digest (binary-safe, unlike sha256)", "crypto"},
 			{"sha1_bytes", "(bytes) -> bytes", "SHA-1 of binary -> 20-byte digest (for legacy auth, e.g. MySQL native password)", "crypto"},
+			{"md5_bytes", "(bytes) -> bytes", "MD5 of binary -> 16-byte digest. LEGACY: only for checking digests others publish (metalinks, mirrors), never for security", "crypto"},
+			{"sha256_file", "(string) -> string", "SHA-256 of a FILE, streamed in 64 KiB chunks -> lowercase hex (\"\" if unreadable). Constant memory, so use it instead of sha256_bytes(read_file_bytes(p)) for big files", "crypto"},
+			{"sha1_file", "(string) -> string", "SHA-1 of a file, streamed -> lowercase hex (\"\" if unreadable) -- e.g. verifying a published sha1sum", "crypto"},
+			{"md5_file", "(string) -> string", "MD5 of a file, streamed -> lowercase hex (\"\" if unreadable). LEGACY digest checking only", "crypto"},
 			{"hmac_sha256_bytes", "(bytes, bytes) -> bytes", "HMAC-SHA256(key, msg) -> 32 bytes (binary-safe)", "crypto"},
 			{"hkdf_sha256", "(bytes, bytes, bytes, int) -> bytes", "HKDF-SHA256(ikm, salt, info, length) -> length bytes", "crypto"},
 			{"pbkdf2_sha256", "(bytes, bytes, int, int) -> bytes", "PBKDF2-HMAC-SHA256(password, salt, iterations, dklen) -> derived key; for password hashing", "crypto"},

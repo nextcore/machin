@@ -281,6 +281,7 @@ zs := make([]int, 0, 100) // empty, room for 100 — append never reallocates
 xs = append(xs, 42)    // grow
 v := xs[0]             // index (0-based)
 xs[1] = 7              // assign element
+sub := xs[1:3]         // slice-range: always a fresh copy, bounds panic
 n := len(xs)           // length
 ys := sort(xs)         // ascending; returns a NEW slice
 zs := sort_by(xs, func(a, b) { return a > b })   // your own ordering
@@ -397,6 +398,9 @@ if has_prefix(f[1], "/users/") {
 }
 ```
 
+`s[i:j]` (and `s[i:]`, `s[:j]`) works too — it is `substr` with the same
+bounds-clamped, fresh-copy semantics, so `s[0:1] == "@"` is a cheap prefix check.
+
 See `examples/complex/strings.mfl` and the HTTP router `examples/complex/router_api.mfl`.
 
 ---
@@ -450,6 +454,7 @@ first := users[0]                                // value copy
 | `write_file_bytes(path, b)` | write raw `bytes` to a file, NUL-safe (`-1` on error) — for binary uploads/assets |
 | `write_file_at(path, off, b)` | write `bytes` at a byte **offset**, creating the file if absent and extending it (with a hole) past the end → bytes written (`-1` on error). The only random-access write — `mmap_file` is read-only — so this is how a file gets filled out of order without buffering it all in RAM |
 | `remove(path)`              | delete a file (`0` ok; `-1` error)           |
+| `rename(from, to)`          | move a file, atomic on one filesystem, replaces `to` (`0` ok; `-1` error) |
 | `list_dir(path)`            | directory entries → `[]string` (excludes `.` / `..`) |
 | `mkdir(path)`               | create a directory (`0` ok; `-1` error)      |
 | `args()`                    | command-line args → `[]string` (`args()[0]` is the program path) |
@@ -637,6 +642,8 @@ when any crypto builtin is used.
 | `rand_bytes(n)`                                | `n` cryptographically-random bytes (CSPRNG)                     |
 | `sha256_bytes(b)`                              | SHA-256 of `b` → 32-byte digest (binary-safe)                   |
 | `sha1_bytes(b)`                                | SHA-1 of `b` → 20-byte digest (legacy auth only)                |
+| `md5_bytes(b)`                                 | MD5 of `b` → 16 bytes (legacy digest checking only)             |
+| `sha256_file(p)` / `sha1_file(p)` / `md5_file(p)` | digest of a file, streamed in constant memory → lowercase hex (`""` if unreadable) |
 | `hmac_sha256_bytes(key, msg)`                  | HMAC-SHA256(key, msg) → 32 bytes                                |
 | `hkdf_sha256(ikm, salt, info, length)`         | HKDF-SHA256 key derivation → `length` bytes                     |
 | `pbkdf2_sha256(pass, salt, iters, dklen)`      | PBKDF2-HMAC-SHA256 → derived key of `dklen` bytes (password hashing) |

@@ -5010,16 +5010,37 @@ static int64_t mfl_write_file_raw(const char* path, int64_t ptr, int64_t nbytes)
    piece, a block in a paged store -- without buffering the whole file in memory.
    Opens "r+b" and falls back to "w+b" so a first write creates the file; returns
    the byte count written, -1 if the file cannot be opened or the seek fails. */
+#ifdef _WIN32
 static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
     if (off < 0) return -1;
     FILE* f = fopen(path, "r+b");
-    if (!f) f = fopen(path, "w+b");
+    if (!f) f = fopen(path, "w+b"); /* not atomic: two first writers can race here (#816) */
     if (!f) return -1;
     if (MFL_FSEEK(f, (MFL_OFF_T)off, SEEK_SET) != 0) { fclose(f); return -1; }
     size_t w = b.len ? fwrite(b.data, 1, (size_t)b.len, f) : 0;
     fclose(f);
     return (int64_t)w;
 }
+#else
+/* POSIX: open(O_CREAT) WITHOUT O_TRUNC plus pwrite, so several goroutines making the
+   first write to a not-yet-existing file never truncate each other's data (#816: the
+   old "r+b" then "w+b" fallback truncated whatever another writer had already put
+   there). pwrite also carries its own offset, so distinct-offset writers need no lock. */
+static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
+    if (off < 0) return -1;
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return -1;
+    int64_t done = 0;
+    while (done < (int64_t)b.len) {
+        ssize_t n = pwrite(fd, b.data + done, (size_t)(b.len - done), (off_t)(off + done));
+        if (n < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+        if (n == 0) break;
+        done += n;
+    }
+    close(fd);
+    return done;
+}
+#endif
 static int64_t mfl_read_file_raw(const char* path, int64_t ptr, int64_t nbytes) {
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
@@ -5029,6 +5050,19 @@ static int64_t mfl_read_file_raw(const char* path, int64_t ptr, int64_t nbytes) 
 }
 /* delete a file (0 on success, -1 on error) — e.g. removing a stored upload. */
 static int64_t mfl_remove_file(const char* path) { return remove(path) == 0 ? 0 : -1; }
+/* rename a file (0 ok, -1 error) -- atomic on one filesystem, and it replaces an existing
+   target. The stage-then-swap primitive: write <dest>.tmp, then rename it over <dest>, so a
+   reader sees the old file or the new one, never half of either. On POSIX the target may be
+   a running binary (the directory entry moves; the process keeps its inode), which a
+   truncating write cannot do (ETXTBSY). Windows' rename refuses an existing target, so
+   there it is MoveFileExA with MOVEFILE_REPLACE_EXISTING. (#818) */
+static int64_t mfl_rename_file(const char* from, const char* to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(from, to) == 0 ? 0 : -1;
+#endif
+}
 /* fsync a path — the missing half of durability. write_file returns when the
    data is in the page cache, so a power loss can still lose it; fsync returns
    only once the storage device has it.
@@ -8555,6 +8589,44 @@ static mfl_bytes mfl_crypto_sha1(mfl_bytes m) {
     SHA1(m.data, (size_t)m.len, out.data);
     return out;
 }
+/* md5_bytes: MD5 of binary -> 16 bytes. Legacy: for checking digests other people
+   publish (metalinks, mirrors), never for security. EVP, since MD5() is deprecated in 3.0. */
+static mfl_bytes mfl_crypto_md5(mfl_bytes m) {
+    mfl_bytes out = mfl_crypto_buf(16);
+    unsigned int n = 16;
+    EVP_Digest(m.data, (size_t)m.len, out.data, &n, EVP_md5(), NULL);
+    return out;
+}
+/* sha256_file / sha1_file / md5_file: stream a file through EVP in 64 KiB chunks and
+   return the lowercase hex digest ("" if the file cannot be read). Memory is constant
+   whatever the file size, unlike sha256_bytes(read_file_bytes(p)) (#817). The result is
+   recorded under --record like any file read, so replay does not need the file. */
+static char* mfl_crypto_file_digest(const char* path, const EVP_MD* md) {
+    if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
+    char hex[2 * EVP_MAX_MD_SIZE + 1];
+    hex[0] = 0;
+    FILE* f = fopen(path, "rb");
+    if (f) {
+        EVP_MD_CTX* c = EVP_MD_CTX_new();
+        int ok = c != NULL && EVP_DigestInit_ex(c, md, NULL) == 1;
+        unsigned char* buf = (unsigned char*)malloc(65536);
+        size_t r;
+        while (ok && buf && (r = fread(buf, 1, 65536, f)) > 0) ok = EVP_DigestUpdate(c, buf, r) == 1;
+        if (ferror(f) || !buf) ok = 0;
+        unsigned char out[EVP_MAX_MD_SIZE];
+        unsigned int n = 0;
+        if (ok) ok = EVP_DigestFinal_ex(c, out, &n) == 1;
+        if (ok) { for (unsigned int i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", out[i]); }
+        free(buf);
+        if (c) EVP_MD_CTX_free(c);
+        fclose(f);
+    }
+    if (mfl_rr_mode == 1) mfl_rr_io_log_bytes(hex, strlen(hex));
+    return mfl_dup(hex);
+}
+static char* mfl_crypto_sha256_file(const char* p) { return mfl_crypto_file_digest(p, EVP_sha256()); }
+static char* mfl_crypto_sha1_file(const char* p) { return mfl_crypto_file_digest(p, EVP_sha1()); }
+static char* mfl_crypto_md5_file(const char* p) { return mfl_crypto_file_digest(p, EVP_md5()); }
 static mfl_bytes mfl_crypto_hmac256(mfl_bytes key, mfl_bytes msg) {
     mfl_bytes out = mfl_crypto_buf(32);
     unsigned int n = 32;
@@ -11165,6 +11237,30 @@ func (g *cgen) expr(e Expr) (string, error) {
 				return "", err
 			}
 		}
+		// the result keeps the base's type (#814): a string slices exactly like
+		// substr(s, lo, hi) — fresh NUL-terminated copy, bounds clamped — and
+		// bytes like bytes_sub; only a slice goes through mfl_subslice (fresh
+		// copy, bounds panic). The typechecker rejects every other base kind.
+		switch g.c.NodeKind(g.curFn, ex.X) {
+		case KString:
+			hi := fmt.Sprintf("mfl_strlen_cached(_ss%d)", id)
+			if ex.Hi != nil {
+				hi, err = g.expr(ex.Hi)
+				if err != nil {
+					return "", err
+				}
+			}
+			return fmt.Sprintf("({ const char* _ss%d = %s; mfl_substr(_ss%d, %s, %s); })", id, x, id, lo, hi), nil
+		case KBytes:
+			hi := fmt.Sprintf("_bb%d.len", id)
+			if ex.Hi != nil {
+				hi, err = g.expr(ex.Hi)
+				if err != nil {
+					return "", err
+				}
+			}
+			return fmt.Sprintf("({ mfl_bytes _bb%d = %s; mfl_bytes_sub(_bb%d, %s, %s); })", id, x, id, lo, hi), nil
+		}
 		hi := fmt.Sprintf("_sl%d.len", id)
 		if ex.Hi != nil {
 			hi, err = g.expr(ex.Hi)
@@ -12421,6 +12517,18 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "sha1_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_sha1(%s)", args[0]), nil
+	case "md5_bytes":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_md5(%s)", args[0]), nil
+	case "sha256_file":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_sha256_file(%s)", args[0]), nil
+	case "sha1_file":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_sha1_file(%s)", args[0]), nil
+	case "md5_file":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_md5_file(%s)", args[0]), nil
 	case "hmac_sha256_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_hmac256(%s, %s)", args[0], args[1]), nil
@@ -12899,6 +13007,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_write_file_raw(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "read_file_raw":
 		return fmt.Sprintf("mfl_read_file_raw(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "rename":
+		return fmt.Sprintf("mfl_rename_file(%s, %s)", args[0], args[1]), nil
 	case "remove":
 		return fmt.Sprintf("mfl_remove_file(%s)", args[0]), nil
 	case "list_dir":

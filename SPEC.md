@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.150.0-4
+Version 0.151.0-1
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
@@ -252,6 +252,10 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 - **Comparisons** yield `bool`; `&&`/`||` short-circuit.
 - **Indexing** `x[i]`: slice (by `int`) or map (by key); also map/slice
   assignment `x[i] = v`.
+- **Slice-range** `x[lo:hi]` (also `x[lo:]`, `x[:hi]`; `lo` defaults 0, `hi`
+  defaults `len(x)`): on a slice it always returns a fresh copy and panics on
+  out-of-range bounds; on a `string`/`bytes` it behaves like
+  `substr`/`bytes_sub` — bounds-clamped, fresh copy.
 - **Field access** `x.f` and assignment `x.f = v`.
 - **Calls** `f(args)`; a function value may also be called: `g()(x)`, `fs[i](x)`.
 - **Receive** `<-ch`.
