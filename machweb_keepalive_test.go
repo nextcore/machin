@@ -1,5 +1,8 @@
 package main
 
+// HTTP keep-alive in machweb's serve (#830): several requests per connection,
+// and framing strict enough that one request cannot smuggle the next.
+
 import (
 	"bufio"
 	"fmt"
@@ -14,85 +17,140 @@ import (
 	"time"
 )
 
-func TestMachwebKeepAlive(t *testing.T) {
-	mw, err := os.ReadFile("framework/machweb.src")
-	if err != nil {
-		t.Skip("framework/machweb.src not found")
-	}
-	port := freeLoopbackPort(t)
-	app := fmt.Sprintf(`
+const keepAliveApp = `
 func handle(req) (res) {
-    res = Response{status: "200 OK", ctype: "text/plain", body: "hello:" + req.path}
+    res = ok_text(req.method + " " + req.path + " [" + req.body + "]")
+    if req.path == "/tag" { res = with_etag(ok_text("tagged"), "v1") }
+    if req.path == "/bin" { res = ok_bytes("application/octet-stream", bytes("abc")) }
 }
-func main() {
-    serve_on("127.0.0.1", %d, func(req) { return handle(req) })
-}
-`, port)
-	prog, perr := progFromSrcErr(string(mw) + app)
-	if perr != nil {
-		t.Fatalf("parse: %v", perr)
+`
+
+func TestMachwebKeepAlive(t *testing.T) {
+	port := freeLoopbackPort(t)
+	dir := t.TempDir()
+	data, err := os.ReadFile("framework/machweb.src")
+	if err != nil {
+		t.Fatal(err)
 	}
-	bin := filepath.Join(t.TempDir(), "ka_server")
-	if err := BuildBinary(prog, bin, false); err != nil {
+	main := fmt.Sprintf("\nfunc main() { set_max_body(100) set_keep_alive(300) serve_on(\"127.0.0.1\", %d, func(req) { return handle(req) }) }\n", port)
+	bin := filepath.Join(dir, "server")
+	if err := BuildBinary(progFromSrc(t, string(data)+keepAliveApp+main), bin, false); err != nil {
 		t.Fatalf("build: %v", err)
 	}
 	cmd := exec.Command(bin)
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	var conn net.Conn
-	for i := 0; i < 200; i++ {
-		if c, err := net.Dial("tcp", addr); err == nil {
-			conn = c
-			break
+	dial := func(t *testing.T) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		var c net.Conn
+		var err error
+		for i := 0; i < 200; i++ {
+			if c, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+				c.SetDeadline(time.Now().Add(10 * time.Second))
+				t.Cleanup(func() { c.Close() })
+				return c, bufio.NewReader(c)
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
+		t.Fatalf("dial: %v", err)
+		return nil, nil
 	}
-	if conn == nil {
-		t.Fatalf("server did not listen on %s", addr)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	br := bufio.NewReader(conn)
-
-	// 1st and 2nd requests: HTTP/1.1 keep-alive on the same TCP connection
-	for _, path := range []string{"/first", "/second"} {
-		fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", path)
-		resp, err := http.ReadResponse(br, nil)
+	read := func(t *testing.T, r *bufio.Reader, method string) (string, *http.Response) {
+		t.Helper()
+		res, err := http.ReadResponse(r, &http.Request{Method: method})
 		if err != nil {
-			t.Fatalf("ReadResponse(%s): %v", path, err)
+			t.Fatalf("read response: %v", err)
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if got := string(body); got != "hello:"+path {
-			t.Fatalf("%s: got body %q, want %q", path, got, "hello:"+path)
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
 		}
-		if got := strings.ToLower(resp.Header.Get("Connection")); got != "keep-alive" {
-			t.Fatalf("%s: got Connection %q, want keep-alive", path, got)
+		return string(body), res
+	}
+	closed := func(t *testing.T, r *bufio.Reader) {
+		t.Helper()
+		if rest, _ := io.ReadAll(r); len(rest) != 0 {
+			t.Fatalf("unexpected bytes before close: %q", rest)
 		}
 	}
 
-	// 3rd request: explicit Connection: close
-	fmt.Fprintf(conn, "GET /third HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		t.Fatalf("ReadResponse(/third): %v", err)
+	t.Run("sequential, binary, HEAD", func(t *testing.T) {
+		c, r := dial(t)
+		for _, step := range []struct{ method, path, want string }{
+			{"GET", "/a", "GET /a []"},
+			{"GET", "/bin", "abc"},
+			{"HEAD", "/h", ""},
+			{"GET", "/b", "GET /b []"},
+		} {
+			fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: x\r\n\r\n", step.method, step.path)
+			if got, res := read(t, r, step.method); got != step.want || res.Close {
+				t.Fatalf("%s %s: got %q close=%v", step.method, step.path, got, res.Close)
+			}
+		}
+		closed(t, r) // the idle timeout ends it
+	})
+	t.Run("304 keeps the connection", func(t *testing.T) {
+		c, r := dial(t)
+		io.WriteString(c, "GET /tag HTTP/1.1\r\nIf-None-Match: \"v1\"\r\n\r\nGET /n HTTP/1.1\r\n\r\n")
+		if _, res := read(t, r, "GET"); res.StatusCode != 304 || res.Close {
+			t.Fatalf("got %d close=%v", res.StatusCode, res.Close)
+		}
+		if got, _ := read(t, r, "GET"); got != "GET /n []" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	t.Run("pipelined with bodies", func(t *testing.T) {
+		c, r := dial(t)
+		io.WriteString(c, "POST /1 HTTP/1.1\r\nContent-Length: 2\r\n\r\nhiPOST /2 HTTP/1.1\r\nContent-Length: 3\r\n\r\nyouGET /3 HTTP/1.1\r\nConnection: close\r\n\r\n")
+		for _, want := range []string{"POST /1 [hi]", "POST /2 [you]", "GET /3 []"} {
+			if got, _ := read(t, r, "GET"); got != want {
+				t.Fatalf("got %q want %q", got, want)
+			}
+		}
+		closed(t, r)
+	})
+	t.Run("split across packets", func(t *testing.T) {
+		c, r := dial(t)
+		for _, part := range []string{"POST /s HT", "TP/1.1\r\nContent-Le", "ngth: 4\r\n\r\nab", "cd"} {
+			io.WriteString(c, part)
+			time.Sleep(30 * time.Millisecond)
+		}
+		if got, _ := read(t, r, "POST"); got != "POST /s [abcd]" {
+			t.Fatalf("got %q", got)
+		}
+	})
+	// each of these must be answered once and closed, never reading on
+	for name, head := range map[string]string{
+		"HTTP/1.0":          "GET /x HTTP/1.0\r\n\r\n",
+		"chunked":           "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"two lengths":       "POST /x HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+		"bad length":        "POST /x HTTP/1.1\r\nContent-Length: 1x\r\n\r\n",
+		"space colon":       "POST /x HTTP/1.1\r\nContent-Length : 0\r\n\r\n",
+		"bare LF":           "POST /x HTTP/1.1\r\nA: b\nContent-Length: 5\r\n\r\n",
+		"body over the cap": "POST /x HTTP/1.1\r\nContent-Length: 101\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, r := dial(t)
+			io.WriteString(c, head+"GET /smuggled HTTP/1.1\r\n\r\n")
+			if _, res := read(t, r, "POST"); !res.Close {
+				t.Fatal("connection kept open")
+			}
+			rest, _ := io.ReadAll(r)
+			if strings.Contains(string(rest), "smuggled") {
+				t.Fatalf("second request served: %q", rest)
+			}
+		})
 	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if got := string(body); got != "hello:/third" {
-		t.Fatalf("/third: got body %q, want %q", got, "hello:/third")
-	}
-	if !resp.Close {
-		t.Fatalf("/third: expected resp.Close=true (Connection: close), got false (Connection=%q)", resp.Header.Get("Connection"))
-	}
-
-	// Server should have closed the connection; next read should hit EOF
-	buf := make([]byte, 1)
-	if n, err := br.Read(buf); n != 0 || err != io.EOF {
-		t.Fatalf("expected EOF after Connection: close, got n=%d err=%v", n, err)
-	}
+	t.Run("lookalike header is not a length", func(t *testing.T) {
+		c, r := dial(t)
+		io.WriteString(c, "GET /l HTTP/1.1\r\nX-Content-Length: 30\r\n\r\nGET /m HTTP/1.1\r\n\r\n")
+		for _, want := range []string{"GET /l []", "GET /m []"} {
+			if got, _ := read(t, r, "GET"); got != want {
+				t.Fatalf("got %q want %q", got, want)
+			}
+		}
+	})
 }

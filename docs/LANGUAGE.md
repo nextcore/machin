@@ -464,6 +464,7 @@ first := users[0]                                // value copy
 | `exec(cmd)`                 | run a shell command and capture output → `(exit_code int, stdout string, stderr string)` — **multi-assign only** |
 | `now()`                     | wall-clock Unix seconds                      |
 | `now_ms()`                  | wall-clock milliseconds                      |
+| `mono_ns()`                 | monotonic nanoseconds, for durations         |
 | `time_fields(ts)`           | decompose a unix timestamp (local) → `[year,month,day,hour,min,sec,weekday(0=Sun),yearday]` |
 | `time_format(ts, fmt)`      | format a unix timestamp (local) with a strftime pattern |
 | `time_format_utc(ts, fmt)`  | like `time_format` but in UTC (gmtime)       |
@@ -512,7 +513,7 @@ first := users[0]                                // value copy
 | `sleep(ms)`                 | suspend the current goroutine (milliseconds) |
 | `listen(port)`              | open a TCP listening socket                  |
 | `listen_on(host, port)` | bind a listening TCP socket to a **specific** address → fd (`-1` on error). `listen` hardcodes `INADDR_ANY`, so a server told to serve `127.0.0.1` is still reachable from the whole network; use this wherever the bind address is a security boundary. `""`/`"0.0.0.0"` = every interface |
-| `accept(fd)`                | accept a connection, return its socket fd    |
+| `accept(fd)`                | accept a connection, return its socket fd (accepted sockets get `TCP_NODELAY`) |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
 | `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
 | `sock_read(fd)`             | one read → `(data, "")`, or empty data with `"eof"`, `"timeout"`, `"reset"` or `"error"` (on Windows `"timeout"` can also mean a dropped connection). Multi-assign only. In a long-lived goroutine wrap each read in `arena { }` |

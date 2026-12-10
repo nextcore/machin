@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.151.0-1
+Version 0.152.0-1
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
@@ -306,6 +306,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `env` | `(string) -> string` | environment variable (`""` if unset) |
 | `now` | `() -> int` | wall-clock time in Unix seconds |
 | `now_ms` | `() -> int` | wall-clock time in milliseconds (for latency) |
+| `mono_ns` | `() -> int` | monotonic nanoseconds for measuring durations (unspecified zero point; resolution depends on the OS) |
 | `time_fields` | `(int) -> []int` | decompose a Unix timestamp (local time) → `[year, month(1-12), day, hour, minute, second, weekday(0=Sun), yearday]` |
 | `time_format` | `(int, string) -> string` | format a Unix timestamp (local time) with a `strftime(3)` pattern (`%Y %m %d %H %M %S %A %B %z %Z %F %T` …) |
 | `time_format_utc` | `(int, string) -> string` | like `time_format` but in UTC (`gmtime`) — the form iCalendar / RFC-3339 timestamps want |
@@ -413,7 +414,7 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `udp_socket` | `(int) -> int` | bind a UDP socket to a port (`0` = an ephemeral port); an fd, or -1 on failure. Shares `close`/`socket_timeout` with a TCP fd, but not `read`/`write` — a datagram socket has no fixed peer to answer |
 | `udp_sendto` | `(int, string, int, bytes) -> int` | send one datagram to host:port; bytes sent, or -1. All-or-nothing — no partial-send loop, unlike `write_bytes` |
 | `udp_recvfrom` | `(int) -> (bytes, string, int)` | receive one datagram as `(payload, sender ip, sender port)`. A timeout or error gives an empty payload with port `0`, so `port != 0` distinguishes it from a datagram that genuinely carried no payload. Multi-assign only. |
-| `listen`, `accept` | `(int) -> int` | open / accept on a TCP socket; `listen` returns `-1` if the port cannot be bound |
+| `listen`, `accept` | `(int) -> int` | open / accept on a TCP socket; `listen` returns `-1` if the port cannot be bound; accepted sockets get `TCP_NODELAY` |
 | `read`, `write` | `(int[, string]) -> string\|int` | socket/fd I/O — concurrent `write`/`write_bytes` calls on one fd run one at a time, so their bytes never interleave; `read` is one `read(2)` of up to 65535 bytes, not a whole message; loop `read_bytes` (NUL-safe) to reassemble a complete request (see `framework/machweb.src`'s `read_request_bytes`, and issue #91) |
 | `close` | `(int\|chan) -> ` | close a socket/fd, or a channel (dispatched by argument) |
 | `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. A channel made inside an `arena { }` block is reclaimed automatically at block exit and needs no `chan_free`. Double free panics; freeing under a blocked plain receive or a spinning `select` panics; and while the freed header is quarantined (~1024 later frees) a stale second free or any later use panics too. Past that window the checks are blind (like `free`). A `--safe` build keeps every `chan_free`'d header and never expires the checks (arena-reclaimed channels still use the bounded ring) |
@@ -768,7 +769,9 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   for truncated answers. Extern code that calls NSS functions is still affected.
   `--static-link <name>` links `lib<name>.a` in place of `-l<name>` for a library
   the program links, searching the `-L` directories and then the compiler's own
-  path, and fails if no archive is found. These apply to native builds only.
+  path, and fails if no archive is found. `--cflags`/`--ldflags` reach the C
+  toolchain on every binary target (native, windows, android-lib;
+  wasm-freestanding takes `--cflags` only); `--static-link` is native-only.
 - A block must declare at least one `fn` or `cstruct` — `header`/`link`/`cflags`
   are modifiers, not declarations. A **types-only** block (cstructs, no fns) is
   allowed: it shares C layouts across modules or declares types whose functions

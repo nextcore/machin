@@ -79,7 +79,7 @@ func headExchange(t *testing.T, c net.Conn, which, v string) string {
 	for _, b := range []byte(v) {
 		fmt.Fprintf(&enc, "%%%02X", b)
 	}
-	fmt.Fprintf(c, "GET /?c=%s&v=%s HTTP/1.1\r\nHost: x\r\n\r\n", which, enc.String())
+	fmt.Fprintf(c, "GET /?c=%s&v=%s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", which, enc.String())
 	out, _ := io.ReadAll(c)
 	return string(out)
 }
@@ -137,12 +137,6 @@ func TestMachwebRefusesResponseHeadBreaks(t *testing.T) {
 				stderr.take()
 				got := get(which, v)
 				want := headRefusal
-				if secure && strings.HasPrefix(which, "s") && which != "status" && which != "sticky" {
-					if !strings.HasPrefix(got, "HTTP/1.1 501 ") {
-						t.Fatalf("%s %q over TLS: %q", which, v, got)
-					}
-					return
-				}
 				if got != want {
 					t.Fatalf("%s %q: got %q", which, v, got)
 				}
@@ -199,22 +193,20 @@ func TestMachwebRefusesResponseHeadBreaks(t *testing.T) {
 			if got := get("lines", "a\nb"); !strings.HasSuffix(got, "\r\n\r\n[]") {
 				t.Fatalf("cookie_lines of a refused response: %q", got)
 			}
-			if !secure {
-				stderr.take()
-				_, body, _ := strings.Cut(get("sse", "a\r\nb\rc\nd"), "\r\n\r\n")
-				data := "data: a\ndata: b\ndata: c\ndata: d\n"
-				want := data + "\n: a\n: b\n: c\n: d\n\nevent: tick\n" + data + "\nresult -1\n"
-				if body != want {
-					t.Fatalf("sse: got %q, want %q", body, want)
-				}
-				_, body, _ = strings.Cut(get("sse", ""), "\r\n\r\n")
-				if want := "data: \n\n: \n\nevent: tick\ndata: \n\nevent: \ndata: x\n\n"; !strings.HasPrefix(body, want) {
-					t.Fatalf("empty sse: %q", body)
-				}
-				time.Sleep(50 * time.Millisecond)
-				if log := stderr.take(); strings.Contains(log, "STREAM RAN") {
-					t.Fatalf("a refused stream ran: %q", log)
-				}
+			stderr.take()
+			_, body, _ := strings.Cut(get("sse", "a\r\nb\rc\nd"), "\r\n\r\n")
+			sseData := "data: a\ndata: b\ndata: c\ndata: d\n"
+			want := sseData + "\n: a\n: b\n: c\n: d\n\nevent: tick\n" + sseData + "\nresult -1\n"
+			if body != want {
+				t.Fatalf("sse: got %q, want %q", body, want)
+			}
+			_, body, _ = strings.Cut(get("sse", ""), "\r\n\r\n")
+			if want := "data: \n\n: \n\nevent: tick\ndata: \n\nevent: \ndata: x\n\n"; !strings.HasPrefix(body, want) {
+				t.Fatalf("empty sse: %q", body)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if log := stderr.take(); strings.Contains(log, "STREAM RAN") {
+				t.Fatalf("a refused stream ran: %q", log)
 			}
 		})
 	}

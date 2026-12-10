@@ -1,5 +1,47 @@
 # Changelog
 
+## v0.152.0-1
+
+**Upstream Sync (v0.152.0 + `machweb` ETag/cache, TCP_NODELAY, keep-alive).**
+- Synced upstream v0.152.0 (`mono_ns()`, `stream_response`/`hijack` over `serve_tls`, `--target windows` extern flags) plus `machweb` ETag/304 cache, `TCP_NODELAY`, gathered binary writes, `SOMAXCONN`, and HTTP keep-alive.
+- Retained Nextcore additions: `machweb` zero-alloc `parse_request_bytes`, `mfl_release` drop-on-last-use, `AnalyzeOwnership`, and `mfl_realloc_owned` tip-growth.
+
+## Unreleased
+
+Check before upgrading: `serve`, `serve_on` and `serve_tls` now keep HTTP/1.1
+connections open. A client that reads until EOF without sending
+`Connection: close` waits for the 5 s idle timeout. `set_keep_alive(0)` restores
+one request per connection.
+
+- machweb: HTTP keep-alive, with `set_keep_alive` and `set_keep_alive_max` (#830).
+  HEAD, 204 and 304 send no body; a 304 or 412 keeps the connection open.
+- `listen` / `listen_on` use `SOMAXCONN` instead of a backlog of 64 (#831).
+
+## v0.152.0
+
+**A monotonic clock, streaming responses over `serve_tls`, and extern build flags on Windows.**
+
+Check before upgrading:
+
+- `mono_ns` is now a builtin name. A function of your own with that name no
+  longer compiles; rename it.
+
+Added:
+
+- `mono_ns()`: monotonic nanoseconds for measuring durations, with an
+  unspecified zero point; recorded and replayed like `now_ms` (#834).
+- `serve_tls` now supports `stream_response` and `hijack` (SSE, WebSocket
+  upgrades over HTTPS) with callbacks written for `serve`; the 501 is gone
+  (#824, #826).
+
+Fixed:
+
+- `--target windows` no longer drops extern `cflags`/`link`, and accepts
+  `--cflags`/`--ldflags` (#810).
+
+Docs: README lists recent projects; the native-speed benchmark now includes C
+and C++.
+
 ## v0.151.0-1
 
 **Upstream Sync (v0.151.0) with `machweb` Keep-Alive & Fast-Path.**

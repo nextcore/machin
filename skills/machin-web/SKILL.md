@@ -54,12 +54,29 @@ Response builders: `ok_text` · `ok_html` · `ok_json` · `ok_bytes(ctype, b)` �
 **`ok_wasm(b)`** · `created` · `bad_request` · `not_found`. Add any header with
 `with_header(res, name, value)` (e.g. `Content-Disposition` for a download filename).
 
+**Keep-alive.** `serve`, `serve_on` and `serve_tls` serve several requests per
+connection: 5 s idle timeout (`set_keep_alive(ms)`, 0 turns it off), 1000 requests
+per connection (`set_keep_alive_max(n)`). Each request runs in its own arena. The
+connection closes whenever the end of a request is unclear (chunked body, odd or
+repeated `Content-Length`). `machweb_handle` still serves one request, so a serial
+accept loop is not held up by an idle client. A client that reads until EOF must
+send `Connection: close`.
+
 **Response head checks.** machweb refuses rather than rewrites: CR or LF in the status,
 content type, location, a cookie or a header line answers a plain 500 and logs
 `machweb: response refused: <field>`. `set_cookie` also refuses `;` (and `=` in the
 name), so `url_encode` arbitrary values; `with_header` refuses `:` in the name.
 `sse_event` refuses an event name with CR/LF (returns -1). The exact rules are in the
 "response head checks" comment in `framework/machweb.src`.
+
+**ETag / 304 + response cache (opt-in).** `etag(text)` / `etag_bytes(bin)` make a
+SHA-256 tag; `with_etag(res, tag)` sets it and machweb answers `304 Not Modified`
+itself when `If-None-Match` matches (GET/HEAD; 412 on other methods) — or skip the
+render with `if_none_match(req, tag)` + `not_modified(tag)`. For unchanged pages,
+`cache_init(max)` once in `main()`, then `cache_lookup(cache_key(req))` /
+`cache_store(key, res)` / `cache_invalidate(key)` / `cache_clear()` — an
+actor-goroutine map with explicit invalidation (entries never expire; stream and
+refused responses are never stored). Both are off unless a handler uses them.
 
 ```go
 func handle(req) (res) {
