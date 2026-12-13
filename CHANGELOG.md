@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.152.0-2
+
+**Upstream Sync (`SOMAXCONN` backlog, close-on-exec fds, deferred mismatch diagnostics).**
+- Synced upstream commits `c578bc6`..`31cdbd5`: `listen()`/`listen_on()` backlog uses `SOMAXCONN` (`#831`, `#837`), close-on-exec (`FD_CLOEXEC`/`O_CLOEXEC`) on sockets and files (`#823`, `#825`), and improved deferred range/index mismatch diagnostics (`#811`, `#813`).
+
 ## v0.152.0-1
 
 **Upstream Sync (v0.152.0 + `machweb` ETag/cache, TCP_NODELAY, keep-alive).**
