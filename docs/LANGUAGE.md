@@ -532,7 +532,7 @@ first := users[0]                                // value copy
 | `http_get(url)`             | GET → `(status int, body string, err string)` — **multi-assign only** |
 | `http_request(method, url, headers, body)` | authenticated HTTP(S): headers are `[]string` of `"Key: Value"` lines; caller owns `Content-Type` → `(status int, body string, err string)`; a header holding CR/LF is refused (`err == "header"`, nothing sent) — **multi-assign only** |
 | `wss_open(url[, headers])`  | open a `wss://` WebSocket → handle (`0` on fail); optional `[]string` of `"Key: Value"` lines sent on the upgrade request (e.g. `"Authorization: Bearer …"`) — a line containing CR/LF is refused |
-| `wss_send(h, msg)` / `wss_recv(h)` | send/receive a text message (`wss_recv` blocks; `""` on close; auto ping/pong) |
+| `wss_send(h, msg)` / `wss_recv(h)` | send/receive a text message (`wss_recv` blocks; `""` on close; auto ping/pong). A handle is goroutine-safe: one goroutine may block in `wss_recv` while another `wss_send`s — concurrent sends never interleave frames (one reader per handle) |
 | `wss_send_bin(h, b)` / `wss_recv_bin(h)` | send/receive a binary message, NUL-safe |
 | `wss_close(h)`              | send close and tear down a WebSocket handle  |
 | `ws_open(url[, headers])`   | open a `ws://` WebSocket (cleartext — the `wss_*` sibling) → handle (`0` on fail); same optional `"Key: Value"` header lines + CR/LF refusal as `wss_open` |
@@ -564,6 +564,7 @@ first := users[0]                                // value copy
 | `poke_f32(p, off, v)` / `poke_f64(p, off, v)` / `peek_f32(p, off)` / `peek_f64(p, off)` | write/read a 4-byte / 8-byte float at byte offset `off` from pointer `p` |
 | `poke_i8`/`poke_i16`/`poke_i32`/`poke_i64`/`poke_u8`/`poke_u16`/`poke_u32`/`poke_u64` and `peek_i8`/`peek_i16`/`peek_i32`/`peek_i64`/`peek_u8`/`peek_u16`/`peek_u32`/`peek_u64` `(p, off[, v])` | write/read a signed or unsigned int of the named width at byte offset `off` (`i` sign-extends on read, `u` zero-extends) |
 | `poke_ptr(p, off, v)` / `peek_ptr(p, off)` | write/read a pointer-sized value at byte offset `off` from pointer `p` |
+| `poke_bytes(p, off, b)`     | copy a `bytes` value into raw memory at `p + off` in one step (NULs included); the caller guarantees `len(b)` writable bytes |
 | `ptr_str(p)`                | read a NUL-terminated C string at pointer `p` → `string` |
 | `ptr_bytes(p, n)`           | copy `n` bytes of raw memory at `p` → `bytes`, NULs included (`flush()` before `write_bytes` if earlier `print` output must come first) |
 | `raw_mode(on)`              | toggle terminal raw mode (`1` enable, `2` also signal keys off, `0` restore) for uncooked keyboard input; restored on exit and on SIGINT/SIGTERM/SIGHUP/SIGQUIT |

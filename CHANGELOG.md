@@ -1,17 +1,6 @@
 # Changelog
 
-## v0.152.0-2
-
-**Upstream Sync (`SOMAXCONN` backlog, close-on-exec fds, deferred mismatch diagnostics).**
-- Synced upstream commits `c578bc6`..`31cdbd5`: `listen()`/`listen_on()` backlog uses `SOMAXCONN` (`#831`, `#837`), close-on-exec (`FD_CLOEXEC`/`O_CLOEXEC`) on sockets and files (`#823`, `#825`), and improved deferred range/index mismatch diagnostics (`#811`, `#813`).
-
-## v0.152.0-1
-
-**Upstream Sync (v0.152.0 + `machweb` ETag/cache, TCP_NODELAY, keep-alive).**
-- Synced upstream v0.152.0 (`mono_ns()`, `stream_response`/`hijack` over `serve_tls`, `--target windows` extern flags) plus `machweb` ETag/304 cache, `TCP_NODELAY`, gathered binary writes, `SOMAXCONN`, and HTTP keep-alive.
-- Retained Nextcore additions: `machweb` zero-alloc `parse_request_bytes`, `mfl_release` drop-on-last-use, `AnalyzeOwnership`, and `mfl_realloc_owned` tip-growth.
-
-## Unreleased
+## v0.153.0
 
 Check before upgrading: `serve`, `serve_on` and `serve_tls` now keep HTTP/1.1
 connections open. A client that reads until EOF without sending
@@ -21,6 +10,16 @@ one request per connection.
 - machweb: HTTP keep-alive, with `set_keep_alive` and `set_keep_alive_max` (#830).
   HEAD, 204 and 304 send no body; a 304 or 412 keeps the connection open.
 - `listen` / `listen_on` use `SOMAXCONN` instead of a backlog of 64 (#831).
+- machweb: opt-in ETag/304 helpers and an in-memory response cache (#839); binary
+  responses go out in one gathered write and accepted sockets get `TCP_NODELAY` (#832).
+- Sockets and files are opened close-on-exec (#823).
+- Check errors for deferred range/index mismatches name the variable, function and cause (#811).
+- An `export func` reuses its only internal instantiation; wasm rejects exports that
+  would need several types (#841).
+- The wss handle is safe for `wss_send` while another goroutine is parked in `wss_recv`
+  (#844), and windows builds link the socket runtime for wss/https-only programs (#847).
+- New builtin `poke_bytes(p, byteOffset, b)`: copies a `bytes` value into raw memory in
+  one memcpy, instead of a `poke_u8` loop (#850).
 
 ## v0.152.0
 

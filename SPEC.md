@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.152.0-2
+Version 0.153.0
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
@@ -472,6 +472,11 @@ another host, except from `https` to `http`, where the 3xx is returned instead.
 `ws_open`/`wss_open` return 0 for a URL with spaces or control characters, or
 one of 2048 bytes or more.
 
+A `wss_*` handle is safe to share across goroutines: `wss_send`/`wss_send_bin`
+may run on one goroutine while another blocks in `wss_recv`/`wss_recv_bin` —
+concurrent sends are serialized so frames never interleave. `ws_*` handles have
+the same guarantee. Use one reader per handle.
+
 ---
 
 ## 9. Multiple return values
@@ -681,11 +686,20 @@ id(42); id("hi"); id(3.14)   // → three native functions
   via `zig cc` — zig bundles clang + a wasi-libc, so it is a single-binary C→wasm
   toolchain (override with `ZIG=`). For the wasm target: each `export func`
   becomes a wasm export (under its source name, via an `export_name` attribute)
-  and a reachability root, so a module needs no `main`; a headerless `extern
+  and a reachability root, so a module needs no `main`. An export is ONE
+  host-callable symbol: when the function is also called internally, the
+  export reuses that call site's instantiation (so the host sees the same
+  signature internal callers get), and an export used at more than one set of
+  types is rejected — constrain the parameter types or split the function.
+  A headerless `extern
   "<mod>"` becomes a wasm import the host supplies (`import_module`/`import_name`);
   and the POSIX socket/tty runtime is emitted only when used (so a frontend module
   references no `socket()`/`termios`). machin ints are i64 (`BigInt` across the JS
-  boundary); strings are pointers into the exported `memory`.
+  boundary); strings are pointers into the exported `memory`. An `export func`
+  the program already calls exports that call's instance signature; one used at
+  more than one set of types is rejected (the host could not pick a signature),
+  and one never called internally gets a root instantiation whose unconstrained
+  parameters default to int like any other slot.
   `machin build --target windows` cross-compiles to a Windows x86-64 `.exe` via
   `zig cc -target x86_64-windows-gnu` (also single-binary; `ZIG=` overrides). The
   Windows port (issue #517) covers the POSIX-independent core under mingw-w64 —
@@ -811,7 +825,7 @@ structs to hand to a foreign function: `alloc(n) -> int` (n **zeroed** bytes),
 `free(p)`, `poke_f32`/`poke_f64`/`poke_i8`/`poke_i16`/`poke_i32`/`poke_i64`/
 `poke_u8`/`poke_u16`/`poke_u32`/`poke_u64`/`poke_ptr(p, byteOffset, v)`,
 `peek_f32`/`peek_f64`/`peek_i8`/`peek_i16`/`peek_i32`/`peek_i64`/
-`peek_u8`/`peek_u16`/`peek_u32`/`peek_u64`/`peek_ptr(p, byteOffset)`, and `ptr_bytes(p, n) -> bytes` (copy `n` bytes, NULs included), `ptr_str(p) -> string` (read a
+`peek_u8`/`peek_u16`/`peek_u32`/`peek_u64`/`peek_ptr(p, byteOffset)`, `poke_bytes(p, byteOffset, b)` (copy a `bytes` value in), and `ptr_bytes(p, n) -> bytes` (copy `n` bytes, NULs included), `ptr_str(p) -> string` (read a
 NUL-terminated C string at `p`). The pattern for a GPU mesh: `poke` the
 vertex/colour arrays and a `Mesh` struct into `alloc`'d memory, `UploadMesh(p, ...)`
 (a `ptr` param — `void*` converts to `Mesh*`, and the call writes the VAO/VBO ids

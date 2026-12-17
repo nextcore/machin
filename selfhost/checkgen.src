@@ -286,6 +286,23 @@ func instantiate(name) (id) {
     istack_pop()
 }
 
+// instantiate_export roots an `export func` (#841): when the function already
+// has exactly one instance — created as a callee while main (or an earlier
+// export) was checked — that instance IS the export; reuse it rather than add
+// a second, default-typed instance that would carry the same export name.
+// With zero or several instances a fresh root is made, as before.
+func instantiate_export(name) {
+    n := 0
+    sole := -1
+    i := 0
+    for i < len(g_insts) {
+        if g_insts[i].src == name { n = n + 1  sole = i }
+        i = i + 1
+    }
+    if n == 1 { return }
+    instantiate(name)
+}
+
 // ---- constraint stores ----
 var g_pa = []int{}       // pair lhs
 var g_pb = []int{}       // pair rhs
@@ -1190,6 +1207,7 @@ func bspec(name) (s) {
     if name == "axpy_f32" { s = "inii>v"  return s }
     if name == "ptr_str" { s = "i>s"  return s }
     if name == "ptr_bytes" { s = "ii>y"  return s }
+    if name == "poke_bytes" { s = "iiy>v"  return s }
     // net / io
     if name == "listen" || name == "accept" || name == "raw_mode" { s = "i>i"  return s }
     if name == "dial" || name == "listen_on" { s = "si>i"  return s }
