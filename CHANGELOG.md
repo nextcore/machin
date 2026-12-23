@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.154.0-1
+
+**Upstream Sync (`v0.154.0` + fixes through `ad07f92`).**
+- Synced upstream `v0.154.0` (MongoDB helpers, TLS pin/CA/session resume, `proc_*` streaming pipes, `listen_on_err`, `mqtt.src`, `ftps.src`, `mcp.src`, `audio.src`, `image_*`).
+- Retained Nextcore additions: `mfl_chunk` / `mfl_release` tip-rewind memory recycling, `AnalyzeOwnership`, and `machweb` keep-alive.
+
 ## v0.154.0
 
 **Store-grade MongoDB helpers, TLS pinning and session resumption, streaming subprocess pipes, and MQTT, FTPS, MCP and audio frameworks.**
