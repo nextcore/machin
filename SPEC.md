@@ -1,6 +1,6 @@
 # The MFL Language Specification
 
-Version 0.153.0
+Version 0.154.0
 
 MFL (Machine-First Language) is a statically-typed, Go-flavored backend language
 **shaped for machine authoring**: minimal syntax, no type annotations, one
@@ -367,6 +367,13 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `deflate_compress` | `(bytes, int) -> bytes` | raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at the given level; the payload a zip entry stores |
 | `deflate_decompress` | `(bytes[, int]) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries); the optional second arg bounds the output size in bytes — pass the uncompressed size from the zip directory for untrusted archives; empty `bytes` on an invalid stream or if a given bound is exceeded (unbounded without it — trusted input only) |
 | `crc32` | `(bytes) -> int` | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` as an `int` in `0`–`4294967295` |
+| `image_decode` | `(bytes) -> int` | decode an encoded image (PNG/JPEG/TGA/BMP/GIF/…) to an image handle (`0` on failure) |
+| `image_free` | `(int)` | release an image handle's pixels |
+| `image_width` / `image_height` / `image_channels` | `(int) -> int` | image geometry; channels is the sample layout `image_pixels` returns (1 gray, 2 gray+alpha, 3 RGB, 4 RGBA) |
+| `image_pixels` | `(int) -> bytes` | raw interleaved samples, `w*h*channels` bytes row-major |
+| `image_resize` | `(int, int, int) -> int` | scale an image to `w`×`h` → new handle (`0` on failure) |
+| `image_encode` | `(int, string, int) -> bytes` | encode an image as `"png"`, `"jpg"`/`"jpeg"`, `"bmp"` or `"tga"` bytes; the int is JPEG quality (ignored by lossless formats) |
+| `image_diff` | `(int, int) -> int` | mean absolute per-sample difference of two same-size images, `0`–`255` (`-1` on bad handle or size mismatch) — the change-gate metric |
 | `rand_bytes` | `(int) -> bytes` | `n` cryptographically-random bytes (CSPRNG) |
 | `sha256_bytes` | `(bytes) -> bytes` | SHA-256 of binary → 32-byte digest (binary-safe) |
 | `hmac_sha256_bytes` | `(bytes, bytes) -> bytes` | HMAC-SHA256(key, msg) → 32 bytes |
@@ -415,6 +422,9 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `udp_sendto` | `(int, string, int, bytes) -> int` | send one datagram to host:port; bytes sent, or -1. All-or-nothing — no partial-send loop, unlike `write_bytes` |
 | `udp_recvfrom` | `(int) -> (bytes, string, int)` | receive one datagram as `(payload, sender ip, sender port)`. A timeout or error gives an empty payload with port `0`, so `port != 0` distinguishes it from a datagram that genuinely carried no payload. Multi-assign only. |
 | `listen`, `accept` | `(int) -> int` | open / accept on a TCP socket; `listen` returns `-1` if the port cannot be bound; accepted sockets get `TCP_NODELAY` |
+| `listen_on` | `(string, int) -> int` | `listen` bound to a specific address (`""`/`"0.0.0.0"` = every interface); `-1` on failure, with a `perror` line on stderr |
+| `listen_on_err` | `(string, int) -> (int, string)` | silent `listen_on`: `fd, why := listen_on_err(host, port)` gives `(fd, "")` or `(-1, reason)` and prints nothing. Multi-assign only |
+| `proc_spawn`, `proc_write`, `proc_close_stdin`, `proc_read_line`, `proc_kill`, `proc_wait` | `(string) -> int`, `(int, bytes) -> int`, `(int) -> int`, `(int) -> string`, `(int) -> int`, `(int) -> int` | streaming subprocess pipes: `proc_spawn(cmd)` runs a shell command with stdin/stdout piped (stderr inherited) and returns a handle (`-1` on failure); `proc_write` feeds stdin, `proc_read_line` returns one stdout line including its newline (`""` = EOF), `proc_kill` sends SIGTERM, `proc_wait` closes stdin, reaps and frees the handle, returning the exit code (128+signal if killed). POSIX only; Windows `proc_spawn` returns `-1` |
 | `read`, `write` | `(int[, string]) -> string\|int` | socket/fd I/O — concurrent `write`/`write_bytes` calls on one fd run one at a time, so their bytes never interleave; `read` is one `read(2)` of up to 65535 bytes, not a whole message; loop `read_bytes` (NUL-safe) to reassemble a complete request (see `framework/machweb.src`'s `read_request_bytes`, and issue #91) |
 | `close` | `(int\|chan) -> ` | close a socket/fd, or a channel (dispatched by argument) |
 | `chan_free` | `(chan T) -> ` | free a channel and any messages still queued in it; the channel must not be used afterwards, and no other goroutine may hold it. A channel made inside an `arena { }` block is reclaimed automatically at block exit and needs no `chan_free`. Double free panics; freeing under a blocked plain receive or a spinning `select` panics; and while the freed header is quarantined (~1024 later frees) a stale second free or any later use panics too. Past that window the checks are blind (like `free`). A `--safe` build keeps every `chan_free`'d header and never expires the checks (arena-reclaimed channels still use the bounded ring) |
@@ -436,6 +446,9 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `ws_close` | `(int) -> int` | send close and tear down the connection |
 | `tls_server_ctx` | `(string, string) -> int` | load a cert+key (PEM files) → a server TLS context handle (0 on fail); for terminating HTTPS/TLS yourself, see `serve_tls` |
 | `tls_accept` | `(int, int) -> int` | `(ctx, fd)` — complete a server-side TLS handshake on an `accept()`'d fd → a tls handle (0 on fail) |
+| `tls_client_fd_ca` | `(int, string, string) -> int` | `(fd, hostname, ca_pem)` — like `tls_client_fd`, but verifies against only the given PEM CA(s) (private-CA LAN devices); never skips verification (0 on fail) |
+| `tls_client_fd_pin` | `(int, string) -> int` | `(fd, sha256_hex)` — accept exactly the leaf certificate whose DER SHA-256 matches; for devices with an unpublished CA (0 on fail) |
+| `tls_session_get` / `tls_client_fd_resume` / `tls_session_reused` | `(int) -> string` / `(int, string, string, string) -> int` / `(int) -> int` | export a client TLS session (hex) and resume it on another fd (FTPS data connections); `ca_pem` "" = public bundle |
 | `tls_client_fd` | `(int, string) -> int` | `(fd, hostname)` — the STARTTLS primitive: upgrade an already-connected, plaintext-negotiated fd to a verified TLS handle in place (0 on fail) |
 | `tls_read` | `(int) -> string` | read one chunk from a tls handle (blocks; `""` at EOF/error) |
 | `tls_read_bytes` | `(int) -> bytes` | read one chunk from a tls handle as raw bytes, NUL-safe |
@@ -592,6 +605,13 @@ id(42); id("hi"); id(3.14)   // → three native functions
     means (stored in a map or closure environment outliving the sender, rather
     than a global, channel, or `go` argument) may be reclaimed while still
     referenced. Keep such values in the receiver's scope.
+  - **Sharing one large read-only value (#873):** since `go` arguments and
+    sends copy, passing a big immutable value (a scene, a table) to N workers
+    makes N copies. Until a `freeze` exists, store it in a package `var`
+    global, assign it once before the `go` statements, and only read it from
+    the workers: a global lives in the main arena for the whole program, is not
+    copied per goroutine, and a write-before-spawn / read-only pattern is
+    race-free under `--race-safe`.
 - A **scoped arena** block, `arena { ... }`, installs a fresh arena for the
   duration of the block and frees everything allocated inside it when the block
   ends. This bounds the memory of a *single* long-lived goroutine that allocates

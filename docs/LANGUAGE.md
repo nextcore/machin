@@ -462,6 +462,7 @@ first := users[0]                                // value copy
 | `exit(code)`                | terminate the process with a status code     |
 | `system(cmd)`               | run a shell command, return its exit code (`-1` if unlaunchable) |
 | `exec(cmd)`                 | run a shell command and capture output → `(exit_code int, stdout string, stderr string)` — **multi-assign only** |
+| `proc_spawn(cmd)` / `proc_write(h, b)` / `proc_close_stdin(h)` / `proc_read_line(h)` / `proc_kill(h)` / `proc_wait(h)` | streaming subprocess: `proc_spawn` starts a shell command with piped stdin/stdout (stderr inherited) and returns a handle (`-1` on failure); `proc_read_line` keeps the trailing newline so `""` is EOF; `proc_wait` reaps it and returns the exit code. POSIX only |
 | `now()`                     | wall-clock Unix seconds                      |
 | `now_ms()`                  | wall-clock milliseconds                      |
 | `mono_ns()`                 | monotonic nanoseconds, for durations         |
@@ -513,6 +514,7 @@ first := users[0]                                // value copy
 | `sleep(ms)`                 | suspend the current goroutine (milliseconds) |
 | `listen(port)`              | open a TCP listening socket                  |
 | `listen_on(host, port)` | bind a listening TCP socket to a **specific** address → fd (`-1` on error). `listen` hardcodes `INADDR_ANY`, so a server told to serve `127.0.0.1` is still reachable from the whole network; use this wherever the bind address is a security boundary. `""`/`"0.0.0.0"` = every interface |
+| `fd, why := listen_on_err(host, port)` | `listen_on` that prints nothing to stderr: `(fd, "")` or `(-1, reason)` with the OS text (`Address already in use`, ...). Multi-assign only |
 | `accept(fd)`                | accept a connection, return its socket fd (accepted sockets get `TCP_NODELAY`) |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
 | `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
@@ -541,6 +543,9 @@ first := users[0]                                // value copy
 | `ws_close(h)`               | send close and tear down a `ws://` handle  |
 | `tls_server_ctx(cert, key)` | load a cert+key (PEM files) → a server TLS context handle (`0` on fail) — for terminating HTTPS/TLS yourself |
 | `tls_accept(ctx, fd)`       | complete a server-side TLS handshake on an accepted `fd` → a tls handle (`0` on fail) |
+| `tls_client_fd_ca(fd, hostname, ca_pem)` | like `tls_client_fd`, but trust only the supplied PEM CA(s) — LAN devices with a private CA |
+| `tls_client_fd_pin(fd, sha256_hex)` | accept only the leaf cert whose DER SHA-256 matches — pinning for LAN devices |
+| `tls_session_get(tls)` / `tls_client_fd_resume(fd, host, ca_pem, session)` / `tls_session_reused(tls)` | export a client TLS session (hex) and resume it on another fd (FTPS data connections); `ca_pem` "" = public bundle |
 | `tls_client_fd(fd, hostname)` | upgrade an already-connected, plaintext fd to a verified TLS handle in place (STARTTLS) |
 | `tls_read(h)` / `tls_write(h, s)` | read from / write to a tls handle — mirror `read`/`write` |
 | `tls_read_bytes(h)` / `tls_write_bytes(h, b)` | NUL-safe binary read/write on a tls handle |
@@ -559,6 +564,13 @@ first := users[0]                                // value copy
 | `deflate_compress(b, level)` | raw-deflate compress (zip method 8 — no zlib header/Adler) → `bytes`; the payload a zip entry stores |
 | `deflate_decompress(b[, max])` | raw-deflate decompress (zip/xlsx/ods/docx entries) → `bytes`; the optional `max` bounds the output size — pass the uncompressed size from the zip directory for untrusted archives; empty on error or if a given bound is exceeded (unbounded without it — trusted input only) |
 | `crc32(b)`                  | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` → `int` in 0–4294967295 |
+| `image_decode(b)`           | decode an encoded image (PNG/JPEG/TGA/BMP/GIF/…) → image handle (`0` on failure); pixels stay in the file's channel count — `image_channels` says which |
+| `image_free(h)`             | release an image handle |
+| `image_width(h)` / `image_height(h)` / `image_channels(h)` | image geometry (`0` on a bad handle) |
+| `image_pixels(h)`           | raw interleaved samples → `bytes` (`w*h*channels`, row-major) |
+| `image_resize(h, w, hh)`    | scale → new image handle (`0` on failure) |
+| `image_encode(h, fmt, q)`   | encode → `bytes` as `"png"`, `"jpg"`/`"jpeg"`, `"bmp"` or `"tga"`; `q` is JPEG quality (ignored by lossless formats) |
+| `image_diff(a, b)`          | mean absolute per-sample difference of two same-size images → `int` 0–255 (`-1` on bad handle/size mismatch) — the screen-frame change gate |
 | `bytes_index(b, needle, from)` | find `needle` in `b` at/after index `from`, NUL-safe (`-1` if absent); for binary protocols / multipart boundaries |
 | `alloc(n)` / `free(p)`      | allocate/free `n` zeroed raw bytes on the heap → pointer (an `int`); for building C buffers/structs to pass over FFI |
 | `poke_f32(p, off, v)` / `poke_f64(p, off, v)` / `peek_f32(p, off)` / `peek_f64(p, off)` | write/read a 4-byte / 8-byte float at byte offset `off` from pointer `p` |
@@ -1055,6 +1067,30 @@ extern "raylib" {
 
 Libraries are linked in declaration order; `cflags` entries are passed directly
 to the C compiler. See `examples/gui/` for a working raylib desktop application.
+
+### Recipe: macOS frameworks via a C-ABI shim
+
+Objective-C/Swift APIs (ScreenCaptureKit, Accessibility, AVFoundation) are not
+callable from `extern` directly. Wrap them in a small shim that exposes plain C
+functions (`extern "C"` in Swift via `@_cdecl`, or `.m`/`.mm` with C
+prototypes), build it into a static library or object, and link it with
+`cflags` plus `-framework` flags:
+
+```go
+extern "shim" {
+    cflags "-I./shim -L./shim -framework ScreenCaptureKit -framework Foundation"
+    link "shim"
+    header "shim.h"
+    fn shim_capture_png(string) i32
+}
+```
+
+Keep the shim's surface C-only (ints, doubles, `const char*`, pointers):
+no ObjC objects cross the boundary. Hand results back through return values or
+out-parameters, not callbacks, when you can. If a framework delivers results on
+its own thread, have the shim queue them and expose a polling function that
+machin calls from its own goroutine, rather than calling into machin from a
+foreign thread. This recipe is untested on a macOS runner so far (see #852).
 
 ---
 

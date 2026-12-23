@@ -64,6 +64,7 @@ machin build examples/complex/primes.mfl --emit-c   # see the generated C
 | `bytes`           | `bytes` type: construct, `to_hex`/`from_hex`, `byte_at`, `bytes_sub`, `bytes_concat`, `bytes_str`; NUL-safe vs string |
 | `zlib`            | `zlib_compress`/`zlib_decompress` over raw `bytes` — level 6 round-trip with a Go `compress/zlib` stream |
 | `deflate`         | `deflate_compress`/`deflate_decompress`/`crc32` — raw deflate (zip method 8) with an optional bounded decompress, the codec `.xlsx`/`.ods`/`.docx` entries use |
+| `image`           | `image_*` over stb — decode an embedded TGA frame, downscale with `image_resize`, re-encode PNG/JPEG, and gate on change with `image_diff` |
 | `sha256`          | `sha256(s)` → lowercase hex; `hmac_sha256(key, msg)` → lowercase hex; webhook signature verification |
 | `crypto`          | OpenSSL crypto suite: SHA-256, HMAC, AES-GCM round-trip (`ct\|\|tag` layout), Ed25519 sign/verify |
 | `argon2`          | Argon2 KDF (`argon2d`/`argon2i`/`argon2id`) — RFC 9106 password hashing for KDBX4/KeePassXC |
@@ -80,6 +81,7 @@ machin build examples/complex/primes.mfl --emit-c   # see the generated C
 | `ffi_ptr`         | C FFI — opaque `ptr` handles |
 | `ffi_struct`      | C FFI — by-value `cstruct` |
 | `game_menu`       | `input()` + interactive menu |
+| `freefall_brain`  | clean-room voice+screen-agent brain spike (#861): line-command parser, 3-tier safety gate, agent loop over `http_request` chat completions — scripted offline demo, `FF_*` env for a live model |
 
 `run.sh` skips any file matching `*server*` or `*_api*`: `http_server`,
 `json_api`, `json_echo_api`, and `router_api` are servers that run forever (or

@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/logo.png" width="140" alt="machin"></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.153.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.154.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/go-1.22-00ADD8" alt="Go">
   <img src="https://img.shields.io/badge/backend-C%20%E2%86%92%20native-orange" alt="Native">
@@ -148,8 +148,10 @@ bin/machin guide  --text                 # print the full feature catalog for ag
 - **Databases:** SQLite builtins; pure-MFL Postgres / MySQL / Redis / MongoDB clients — no C libs, connection pooling
 - **Web:** [`machweb`](framework/) HTTP framework (router, cookies, SSO, SSE streaming, file uploads, proxy hardening) + reactive wasm frontend
 - **CLI:** [`flags.src`](framework/flags.src) — a composable flag parser (short/long flags, bools, `=`/space values)
+- **Agent tooling:** [`mcp.src`](framework/mcp.src) — an MCP server over stdio (newline-delimited JSON-RPC) so any MCP host can call your program's tools
 - **Crypto:** SHA-256, HMAC, HKDF, Ed25519, X25519, AES-GCM/CBC — binary and text paths
 - **Compression:** `zlib_compress` / `zlib_decompress` over raw `bytes`; raw `deflate_*` (zip method 8) + `crc32` for zip-based formats
+- **Images:** `image_*` decode/encode/resize/diff over stb (PNG, JPEG, TGA, BMP, GIF…) — screen-frame downscale + change-gating, self-contained (no system image lib)
 - **C FFI:** `extern` blocks, by-value structs, opaque handles — real raylib 3D games
 
 Full surface and grammar: [`SPEC.md`](SPEC.md). Runnable programs: [`examples/`](examples/).

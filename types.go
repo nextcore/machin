@@ -2138,6 +2138,8 @@ func (c *Checker) multiRetBuiltin(name string) (args []int, rets []int, ok bool)
 		return []int{c.cInt}, []int{c.cBytes, c.cString}, true
 	case "dial_timeout":
 		return []int{c.cString, c.cInt, c.cInt}, []int{c.cInt, c.cString}, true
+	case "listen_on_err":
+		return []int{c.cString, c.cInt}, []int{c.cInt, c.cString}, true
 	case "udp_recvfrom":
 		return []int{c.cInt}, []int{c.cBytes, c.cString, c.cInt}, true
 	case "rsa_generate":
@@ -2494,6 +2496,53 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("crc32: 1 arg (data bytes)")
 		}
 		c.addPair(argSlots[0], c.cBytes)
+		return c.cInt, nil
+	case "image_decode":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("image_decode: 1 arg (encoded image bytes)")
+		}
+		c.addPair(argSlots[0], c.cBytes)
+		return c.cInt, nil
+	case "image_free":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("image_free: 1 arg (image handle)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cVoid, nil
+	case "image_width", "image_height", "image_channels":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("%s: 1 arg (image handle)", ex.Callee)
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "image_pixels":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("image_pixels: 1 arg (image handle)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cBytes, nil
+	case "image_resize":
+		if len(argSlots) != 3 {
+			return 0, fmt.Errorf("image_resize: 3 args (image handle, width, height)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
+		c.addPair(argSlots[2], c.cInt)
+		return c.cInt, nil
+	case "image_encode":
+		if len(argSlots) != 3 {
+			return 0, fmt.Errorf("image_encode: 3 args (image handle, format string, jpeg quality int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		c.addPair(argSlots[2], c.cInt)
+		return c.cBytes, nil
+	case "image_diff":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("image_diff: 2 args (image handle, image handle)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
 		return c.cInt, nil
 	case "rand_bytes":
 		if len(argSlots) != 1 {
@@ -3434,6 +3483,43 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cString)
 		return c.cInt, nil
+	case "proc_spawn":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_spawn: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cString)
+		return c.cInt, nil
+	case "proc_write":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("proc_write: 2 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cBytes)
+		return c.cInt, nil
+	case "proc_close_stdin":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_close_stdin: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "proc_read_line":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_read_line: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cString, nil
+	case "proc_kill":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_kill: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "proc_wait":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_wait: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
 	case "mkdir":
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("mkdir: 1 arg (path)")
@@ -3588,6 +3674,8 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		return 0, fmt.Errorf("http_get returns 3 values; use: status, body, err := http_get(url)")
 	case "sock_read":
 		return 0, fmt.Errorf("sock_read returns 2 values; use: data, err := sock_read(fd)")
+	case "listen_on_err":
+		return 0, fmt.Errorf("listen_on_err returns 2 values; use: fd, err := listen_on_err(host, port)")
 	case "dial_timeout":
 		return 0, fmt.Errorf("dial_timeout returns 2 values; use: fd, err := dial_timeout(host, port, ms)")
 	case "udp_recvfrom":
@@ -3694,6 +3782,42 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cInt)
 		c.addPair(argSlots[1], c.cString)
+		return c.cInt, nil
+	case "tls_client_fd_ca":
+		if len(argSlots) != 3 {
+			return 0, fmt.Errorf("tls_client_fd_ca: 3 args (fd int, hostname string, ca_pem string)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		c.addPair(argSlots[2], c.cString)
+		return c.cInt, nil
+	case "tls_client_fd_pin":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("tls_client_fd_pin: 2 args (fd int, sha256_hex string)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		return c.cInt, nil
+	case "tls_session_get":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("tls_session_get: 1 arg (tls int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cString, nil
+	case "tls_session_reused":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("tls_session_reused: 1 arg (tls int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "tls_client_fd_resume":
+		if len(argSlots) != 4 {
+			return 0, fmt.Errorf("tls_client_fd_resume: 4 args (fd int, hostname string, ca_pem string, session string)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		c.addPair(argSlots[2], c.cString)
+		c.addPair(argSlots[3], c.cString)
 		return c.cInt, nil
 	case "tls_server_ctx":
 		if len(argSlots) != 2 {

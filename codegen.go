@@ -229,6 +229,7 @@ type cgen struct {
 	usesNet      bool            // program calls dial/listen/accept/read/write/close(fd) -> emit POSIX socket runtime
 	usesTTY      bool            // program calls raw_mode/read_key -> emit termios/select runtime
 	usesZlib     bool            // program calls zlib_* -> emit zlib runtime + link -lz
+	usesImage    bool            // program calls image_* -> emit stb image runtime (self-contained, no -l)
 	target       string          // "" or "native" (default) -> cc; "wasm" -> zig cc, lean runtime, FFI as imports, exports
 	globals      map[string]bool // package-global names (emitted as C statics, mfl_g_<name>)
 	bodyOnly     bool            // oracle mode: emit only the program-specific C (skip the static runtime blocks)
@@ -5133,6 +5134,97 @@ static int64_t mfl_fsync(const char* path) {
     if (e == EINVAL) return 0;
     return -1;
 }
+/* Streaming subprocess pipes: proc_spawn runs a shell command with its stdin and
+   stdout connected to pipes (stderr is inherited), unlike exec which buffers the
+   whole run. Handles are small positive ints (-1 = failure). proc_read_line keeps
+   the trailing newline, so "" means EOF. POSIX only; Windows and wasm builds
+   return -1 (wasi-libc has no fork/pipe/waitpid — same guard class as #463). */
+#if !defined(__wasm__) && !defined(_WIN32)
+#include <signal.h>
+#include <sys/wait.h>
+#define MFL_MAXPROC 64
+static struct { pid_t pid; int wfd, rfd; char buf[4096]; int pos, n; } mfl_procs[MFL_MAXPROC + 1];
+static int64_t mfl_proc_spawn(const char* cmd) {
+    int h = 1;
+    while (h <= MFL_MAXPROC && mfl_procs[h].pid) h++;
+    if (h > MFL_MAXPROC) return -1;
+    int in[2], out[2];
+    if (pipe(in) < 0) return -1;
+    if (pipe(out) < 0) { close(in[0]); close(in[1]); return -1; }
+    signal(SIGPIPE, SIG_IGN);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return -1; }
+    if (pid == 0) {
+        dup2(in[0], 0); dup2(out[1], 1);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        for (int i = 1; i <= MFL_MAXPROC; i++) if (mfl_procs[i].pid) { close(mfl_procs[i].wfd); close(mfl_procs[i].rfd); }
+        execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+        _exit(127);
+    }
+    close(in[0]); close(out[1]);
+    mfl_procs[h].pid = pid; mfl_procs[h].wfd = in[1]; mfl_procs[h].rfd = out[0];
+    mfl_procs[h].pos = mfl_procs[h].n = 0;
+    return h;
+}
+static int mfl_proc_ok(int64_t h) { return h >= 1 && h <= MFL_MAXPROC && mfl_procs[h].pid; }
+static int64_t mfl_proc_write(int64_t h, mfl_bytes b) {
+    if (!mfl_proc_ok(h) || mfl_procs[h].wfd < 0) return -1;
+    int64_t off = 0;
+    while (off < b.len) {
+        ssize_t w = write(mfl_procs[h].wfd, b.data + off, (size_t)(b.len - off));
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        off += w;
+    }
+    return 0;
+}
+static int64_t mfl_proc_close_stdin(int64_t h) {
+    if (!mfl_proc_ok(h) || mfl_procs[h].wfd < 0) return -1;
+    close(mfl_procs[h].wfd); mfl_procs[h].wfd = -1;
+    return 0;
+}
+static const char* mfl_proc_read_line(int64_t h) {
+    size_t cap = 128, len = 0;
+    char* out = (char*)mfl_alloc(cap);
+    out[0] = 0;
+    if (!mfl_proc_ok(h)) return out;
+    for (;;) {
+        if (mfl_procs[h].pos >= mfl_procs[h].n) {
+            ssize_t r = read(mfl_procs[h].rfd, mfl_procs[h].buf, sizeof mfl_procs[h].buf);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            mfl_procs[h].pos = 0; mfl_procs[h].n = (int)r;
+        }
+        char c = mfl_procs[h].buf[mfl_procs[h].pos++];
+        if (len + 2 > cap) { char* o2 = (char*)mfl_alloc(cap * 2); memcpy(o2, out, len); out = o2; cap *= 2; }
+        out[len++] = c; out[len] = 0;
+        if (c == '\n') break;
+    }
+    return out;
+}
+static int64_t mfl_proc_kill(int64_t h) {
+    if (!mfl_proc_ok(h)) return -1;
+    return kill(mfl_procs[h].pid, SIGTERM) == 0 ? 0 : -1;
+}
+static int64_t mfl_proc_wait(int64_t h) {
+    if (!mfl_proc_ok(h)) return -1;
+    if (mfl_procs[h].wfd >= 0) close(mfl_procs[h].wfd);
+    int st = 0;
+    while (waitpid(mfl_procs[h].pid, &st, 0) < 0 && errno == EINTR) {}
+    close(mfl_procs[h].rfd);
+    mfl_procs[h].pid = 0;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return -1;
+}
+#else
+static int64_t mfl_proc_spawn(const char* cmd) { (void)cmd; return -1; }
+static int64_t mfl_proc_write(int64_t h, mfl_bytes b) { (void)h; (void)b; return -1; }
+static int64_t mfl_proc_close_stdin(int64_t h) { (void)h; return -1; }
+static const char* mfl_proc_read_line(int64_t h) { (void)h; return ""; }
+static int64_t mfl_proc_kill(int64_t h) { (void)h; return -1; }
+static int64_t mfl_proc_wait(int64_t h) { (void)h; return -1; }
+#endif
 /* read a file's raw bytes (NUL-safe, unlike read_file which returns a C string).
    Empty bytes if the file can't be opened. */
 static mfl_bytes mfl_read_file_bytes(const char* path) {
@@ -6242,8 +6334,7 @@ static void mfl_conn_close_now(int64_t fd) {
    IPv6 address gets an IPv6 socket. AI_PASSIVE is what makes a NULL host mean
    "bind everything" rather than "resolve the local hostname".
    Returns the fd, or -1 if the address cannot be resolved or bound. */
-static int64_t mfl_listen_on(const char* host, int64_t port) {
-    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+static int64_t mfl_listen_on_raw(const char* host, int64_t port, char* why, size_t whylen) {
     mfl_net_init();
     struct addrinfo hints, *res, *rp;
     memset(&hints, 0, sizeof(hints));
@@ -6251,28 +6342,57 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
     hints.ai_flags = AI_PASSIVE;
     const char* h = (host && *host && strcmp(host, "0.0.0.0") != 0) ? host : NULL;
     char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
+    why[0] = 0;
+    if (port < 0 || port > 65535) { snprintf(why, whylen, "port out of range"); return -1; }
     if (mfl_getaddrinfo(h, ps, &hints, &res) != 0) {
-        if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
+        snprintf(why, whylen, "cannot resolve address");
         return -1;
     }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
         fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
-        if (fd < 0) continue;
+        if (fd < 0) { snprintf(why, whylen, "%s", strerror(errno)); continue; }
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
         if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, MFL_LISTEN_BACKLOG) == 0) break;
+        snprintf(why, whylen, "%s", strerror(errno));
         MFL_CLOSESOCK(fd); fd = -1;
     }
     mfl_freeaddrinfo(res);
-    if (fd < 0) perror("listen_on");
+    if (fd >= 0) why[0] = 0;
+    return fd;
+}
+static int64_t mfl_listen_on(const char* host, int64_t port) {
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    char why[128];
+    int64_t fd = mfl_listen_on_raw(host, port, why, sizeof(why));
+    if (fd < 0 && *why) fprintf(stderr, "listen_on: %s\n", why);
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
+}
+/* listen_on_err: listen_on that prints nothing and hands back the reason. */
+typedef struct { int64_t fd; char* err; } mfl_listen_on_err_result;
+static mfl_listen_on_err_result mfl_listen_on_err(const char* host, int64_t port) {
+    mfl_listen_on_err_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    char why[128];
+    R.fd = mfl_listen_on_raw(host, port, why, sizeof(why));
+    R.err = mfl_dup_arena(why, strlen(why));
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(why, strlen(why));
+    }
+    return R;
 }
 static int64_t mfl_listen(int64_t port) {
     mfl_net_init();
     /* replay: return the recorded fd without binding a real port (it may be taken, and
        no bytes flow through it on replay anyway — reads are served from the I/O log). */
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    if (port < 0 || port > 65535) { fprintf(stderr, "listen: port out of range\n"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int fd = socket(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { perror("listen: socket"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
@@ -7147,6 +7267,160 @@ static int64_t mfl_zlib_crc32(mfl_bytes in) {
 }
 `
 
+// imageStbC returns the three vendored stb headers (vendor/stb, public domain)
+// as one C fragment: each is emitted under its *_IMPLEMENTATION define so the
+// generated program compiles the implementations inline — self-contained, no
+// system image library and no -l flags on any target. The headers are gzipped
+// in the binary and decompressed here; only image_* programs pay for it.
+func imageStbC() (string, error) {
+	var out strings.Builder
+	parts := []struct {
+		def string
+		gz  []byte
+	}{
+		{"STB_IMAGE_IMPLEMENTATION", stbImageGH},
+		{"STB_IMAGE_WRITE_IMPLEMENTATION", stbImageWriteGH},
+		{"STB_IMAGE_RESIZE_IMPLEMENTATION", stbImageResizeGH},
+	}
+	for _, p := range parts {
+		raw, err := gunzip(p.gz)
+		if err != nil {
+			return "", fmt.Errorf("stb header: %w", err)
+		}
+		fmt.Fprintf(&out, "#define %s\n", p.def)
+		out.Write(raw)
+		out.WriteByte('\n')
+	}
+	return out.String(), nil
+}
+
+// imageRuntime wraps the vendored stb headers (emitted just above it by
+// imageStbC) behind int image handles for the image_* builtins: decode any
+// stb-supported format (PNG/JPEG/TGA/BMP/GIF/...), query geometry, copy the
+// raw samples out as bytes, resize, re-encode to PNG/JPEG/BMP/TGA bytes, and
+// diff two same-size images. A handle is a pointer to an mfl_image — malloc'd,
+// like a sqlite handle, so image_free releases it independently of the arena.
+// Pixels keep the file's native channel count (1 gray, 2 gray+alpha, 3 RGB,
+// 4 RGBA); image_channels reports the layout image_pixels returns.
+const imageRuntime = `typedef struct { int w, h, c; unsigned char* px; } mfl_image;
+
+static mfl_image* mfl_image_ptr(int64_t h) { return (mfl_image*)(intptr_t)h; }
+
+/* decode an encoded image (PNG/JPEG/TGA/BMP/GIF/PSD/HDR/PIC/PNM — whatever
+   stb_image reads) to raw interleaved samples. Returns an image handle, or 0
+   on undecodable input. */
+static int64_t mfl_image_decode(mfl_bytes in) {
+    if (in.data == NULL || in.len <= 0) return 0;
+    int w = 0, h = 0, c = 0;
+    /* stbi_load_from_memory takes an int length; past 2 GiB the input cannot
+       be a real encoded image anyway. */
+    int ilen = in.len > 2147483647LL ? 2147483647 : (int)in.len;
+    unsigned char* px = stbi_load_from_memory(in.data, ilen, &w, &h, &c, 0);
+    if (px == NULL) return 0;
+    mfl_image* im = (mfl_image*)calloc(1, sizeof(mfl_image));
+    if (im == NULL) { stbi_image_free(px); return 0; }
+    im->w = w; im->h = h; im->c = c; im->px = px;
+    return (int64_t)(intptr_t)im;
+}
+static int64_t mfl_image_width(int64_t h)    { mfl_image* im = mfl_image_ptr(h); return im ? im->w : 0; }
+static int64_t mfl_image_height(int64_t h)   { mfl_image* im = mfl_image_ptr(h); return im ? im->h : 0; }
+static int64_t mfl_image_channels(int64_t h) { mfl_image* im = mfl_image_ptr(h); return im ? im->c : 0; }
+static void mfl_image_free(int64_t h) {
+    mfl_image* im = mfl_image_ptr(h);
+    if (im) { stbi_image_free(im->px); free(im); }
+}
+/* raw interleaved samples, w*h*channels bytes in row-major order. */
+static mfl_bytes mfl_image_pixels(int64_t h) {
+    mfl_bytes b; b.len = 0; b.data = (uint8_t*)mfl_alloc(1);
+    mfl_image* im = mfl_image_ptr(h);
+    if (im == NULL) return b;
+    size_t n = (size_t)im->w * (size_t)im->h * (size_t)im->c;
+    b.data = (uint8_t*)mfl_alloc(n ? n : 1);
+    if (n) memcpy(b.data, im->px, n);
+    b.len = (int64_t)n;
+    return b;
+}
+/* scale to nw x nh (sRGB-aware Mitchell/cubic filter) as a NEW image handle;
+   0 on bad args or alloc failure. The source handle stays valid. */
+static int64_t mfl_image_resize(int64_t h, int64_t nw, int64_t nh) {
+    mfl_image* im = mfl_image_ptr(h);
+    if (im == NULL || nw <= 0 || nh <= 0 || nw > 16777216 || nh > 16777216) return 0;
+    size_t n = (size_t)nw * (size_t)nh * (size_t)im->c;
+    unsigned char* out = (unsigned char*)malloc(n ? n : 1);
+    if (out == NULL) return 0;
+    int alpha = im->c == 2 ? 1 : im->c == 4 ? 3 : STBIR_ALPHA_CHANNEL_NONE;
+    int ok = stbir_resize_uint8_srgb(im->px, im->w, im->h, 0, out, (int)nw, (int)nh, 0,
+                                     im->c, alpha, 0);
+    if (!ok) { free(out); return 0; }
+    mfl_image* r = (mfl_image*)calloc(1, sizeof(mfl_image));
+    if (r == NULL) { free(out); return 0; }
+    r->w = (int)nw; r->h = (int)nh; r->c = im->c; r->px = out;
+    return (int64_t)(intptr_t)r;
+}
+/* stb_image_write callback target: a growable byte buffer. */
+typedef struct { unsigned char* data; size_t len, cap; int oom; } mfl_img_wbuf;
+static void mfl_img_write_cb(void* ctx, void* data, int size) {
+    mfl_img_wbuf* b = (mfl_img_wbuf*)ctx;
+    if (size <= 0) return;
+    if (b->len + (size_t)size > b->cap) {
+        size_t nc = b->cap ? b->cap : 8192;
+        while (nc < b->len + (size_t)size) nc *= 2;
+        unsigned char* nd = (unsigned char*)realloc(b->data, nc);
+        if (nd == NULL) { b->oom = 1; return; }
+        b->data = nd; b->cap = nc;
+    }
+    memcpy(b->data + b->len, data, (size_t)size);
+    b->len += (size_t)size;
+}
+/* encode an image to "png", "jpg"/"jpeg", "bmp" or "tga" bytes. quality is the
+   JPEG quality (1-100, <=0 for stb's default 90) and ignored by the lossless
+   formats. Empty bytes on a bad handle, unknown format, or encode failure. */
+static mfl_bytes mfl_image_encode(int64_t h, const char* fmt, int64_t quality) {
+    mfl_bytes b; b.len = 0; b.data = (uint8_t*)mfl_alloc(1);
+    mfl_image* im = mfl_image_ptr(h);
+    if (im == NULL || fmt == NULL) return b;
+    mfl_img_wbuf wb; wb.data = NULL; wb.len = 0; wb.cap = 0; wb.oom = 0;
+    int ok = 0;
+    if (strcmp(fmt, "png") == 0)
+        ok = stbi_write_png_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px, 0);
+    else if (strcmp(fmt, "bmp") == 0)
+        ok = stbi_write_bmp_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px);
+    else if (strcmp(fmt, "tga") == 0)
+        ok = stbi_write_tga_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px);
+    else if (strcmp(fmt, "jpg") == 0 || strcmp(fmt, "jpeg") == 0)
+        ok = stbi_write_jpg_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px, (int)quality);
+    if (!ok || wb.oom) { free(wb.data); return b; }
+    b.data = (uint8_t*)mfl_alloc(wb.len ? wb.len : 1);
+    if (wb.len) memcpy(b.data, wb.data, wb.len);
+    b.len = (int64_t)wb.len;
+    free(wb.data);
+    return b;
+}
+/* mean absolute per-sample difference between two images, 0-255 — the
+   change-gate metric for screen-frame loops. Images must share width and
+   height; when their channel counts differ the shared prefix channels are
+   compared. -1 on a bad handle or mismatched dimensions. */
+static int64_t mfl_image_diff(int64_t ha, int64_t hb) {
+    mfl_image* a = mfl_image_ptr(ha);
+    mfl_image* b = mfl_image_ptr(hb);
+    if (a == NULL || b == NULL) return -1;
+    if (a->w != b->w || a->h != b->h) return -1;
+    int c = a->c < b->c ? a->c : b->c;
+    if (c <= 0) return -1;
+    int64_t npx = (int64_t)a->w * (int64_t)a->h;
+    uint64_t sum = 0;
+    for (int64_t p = 0; p < npx; p++) {
+        const unsigned char* pa = a->px + (size_t)p * (size_t)a->c;
+        const unsigned char* pb = b->px + (size_t)p * (size_t)b->c;
+        for (int k = 0; k < c; k++) {
+            int d = (int)pa[k] - (int)pb[k];
+            sum += (uint64_t)(d < 0 ? -d : d);
+        }
+    }
+    return (int64_t)(sum / ((uint64_t)npx * (uint64_t)c));
+}
+`
+
 // tlsCoreRuntime holds the shared OpenSSL plumbing (a verified TLS dial) used by
 // both the HTTPS client and the WebSocket client. Emitted whenever a program
 // uses native TLS (https_* or wss_*); linked against -lssl -lcrypto. A single
@@ -7319,6 +7593,156 @@ static int64_t mfl_tls_client_fd(int64_t fd, const char* host) {
     int64_t h = mfl_tls_slot_alloc(ssl);
     if (h == 0) { mfl_tls_hangup(ssl); return 0; }   /* conn table full */
     return h;
+}
+
+/* tls_client_fd_ca (#889): like tls_client_fd, but verify the chain against ONLY
+   the caller-supplied PEM CA(s) (private-CA LAN devices) — the public bundle is
+   not consulted, and verification is never skipped. Name is checked against
+   CN/SAN. Does not close fd on failure. */
+static int64_t mfl_tls_client_fd_ca(int64_t fd, const char* host, const char* ca_pem) {
+    if (!ca_pem) return 0;
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return 0;
+    BIO* bio = BIO_new_mem_buf(ca_pem, -1);
+    X509_STORE* st = SSL_CTX_get_cert_store(ctx);
+    int n = 0;
+    if (bio && st) {
+        X509* x;
+        while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+            if (X509_STORE_add_cert(st, x) == 1) n++;
+            X509_free(x);
+        }
+    }
+    if (bio) BIO_free(bio);
+    if (n == 0) { SSL_CTX_free(ctx); return 0; }
+    SSL* ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);   /* ssl holds its own reference */
+    if (!ssl) return 0;
+    SSL_set_fd(ssl, (int)fd);
+    SSL_set_tlsext_host_name(ssl, host);
+    SSL_set1_host(ssl, host);
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    mfl_conn_tls_register();
+    int64_t h = mfl_tls_slot_alloc(ssl);
+    if (h == 0) { mfl_tls_hangup(ssl); return 0; }
+    return h;
+}
+
+/* tls_client_fd_pin (#889): accept exactly the leaf certificate whose SHA-256
+   (of the DER) equals sha256_hex (case-insensitive, ':' separators allowed).
+   The chain/name are not checked — the pin IS the trust anchor — but a
+   mismatching or absent certificate always fails. Does not close fd on failure. */
+static int64_t mfl_tls_client_fd_pin(int64_t fd, const char* pin) {
+    if (!pin) return 0;
+    char want[65]; int n = 0;
+    for (const char* p = pin; *p; p++) {
+        if (*p == ':' || *p == ' ') continue;
+        if (n >= 64) return 0;
+        want[n++] = (char)((*p >= 'A' && *p <= 'F') ? *p + 32 : *p);
+    }
+    if (n != 64) return 0;
+    want[n] = 0;
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return 0;
+    SSL* ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);
+    if (!ssl) return 0;
+    SSL_set_fd(ssl, (int)fd);
+    SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
+    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    X509* cert = SSL_get1_peer_certificate(ssl);
+    if (!cert) { SSL_free(ssl); return 0; }
+    unsigned char md[32]; unsigned int mdl = 0;
+    int ok = X509_digest(cert, EVP_sha256(), md, &mdl) == 1 && mdl == 32;
+    X509_free(cert);
+    if (ok) {
+        char got[65];
+        for (int i = 0; i < 32; i++) snprintf(got + 2*i, 3, "%02x", md[i]);
+        ok = strcmp(got, want) == 0;
+    }
+    if (!ok) { SSL_free(ssl); return 0; }
+    mfl_conn_tls_register();
+    int64_t h = mfl_tls_slot_alloc(ssl);
+    if (h == 0) { mfl_tls_hangup(ssl); return 0; }
+    return h;
+}
+
+/* tls_session_get / tls_client_fd_resume / tls_session_reused (#891): export a
+   client session as hex (i2d_SSL_SESSION) and resume it on another fd — FTPS
+   data connections must reuse the control connection's session. The ticket
+   arrives after the handshake (TLS 1.3), so call tls_session_get after the
+   first read. resume verifies like tls_client_fd (public bundle) or, with a
+   non-empty ca_pem, like tls_client_fd_ca. A refused resumption still
+   completes a full, verified handshake: check tls_session_reused. */
+static char* mfl_tls_session_get(int64_t h) {
+    SSL* ssl = mfl_tls_slot_ssl(h);
+    char* out;
+    SSL_SESSION* sess = ssl ? SSL_get1_session(ssl) : NULL;
+    int n = sess ? i2d_SSL_SESSION(sess, NULL) : 0;
+    if (n <= 0) { if (sess) SSL_SESSION_free(sess); out = mfl_alloc(1); out[0] = 0; return out; }
+    unsigned char* der = malloc((size_t)n);
+    unsigned char* p = der;
+    i2d_SSL_SESSION(sess, &p);
+    SSL_SESSION_free(sess);
+    out = mfl_alloc((size_t)n * 2 + 1);
+    for (int i = 0; i < n; i++) snprintf(out + 2*i, 3, "%02x", der[i]);
+    free(der);
+    return out;
+}
+static int64_t mfl_tls_session_reused(int64_t h) {
+    SSL* ssl = mfl_tls_slot_ssl(h);
+    return ssl ? (int64_t)SSL_session_reused(ssl) : 0;
+}
+static int64_t mfl_tls_client_fd_resume(int64_t fd, const char* host, const char* ca_pem, const char* sess_hex) {
+    if (!host || !ca_pem || !sess_hex) return 0;
+    size_t hl = strlen(sess_hex);
+    if (hl == 0 || hl % 2) return 0;
+    unsigned char* der = malloc(hl / 2);
+    for (size_t i = 0; i < hl / 2; i++) {
+        unsigned int b;
+        if (sscanf(sess_hex + 2*i, "%2x", &b) != 1) { free(der); return 0; }
+        der[i] = (unsigned char)b;
+    }
+    const unsigned char* dp = der;
+    SSL_SESSION* sess = d2i_SSL_SESSION(NULL, &dp, (long)(hl / 2));
+    free(der);
+    if (!sess) return 0;
+    SSL_CTX* ctx;
+    if (*ca_pem) {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) { SSL_SESSION_free(sess); return 0; }
+        BIO* bio = BIO_new_mem_buf(ca_pem, -1);
+        X509_STORE* st = SSL_CTX_get_cert_store(ctx);
+        int n = 0;
+        if (bio && st) {
+            X509* x;
+            while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+                if (X509_STORE_add_cert(st, x) == 1) n++;
+                X509_free(x);
+            }
+        }
+        if (bio) BIO_free(bio);
+        if (n == 0) { SSL_CTX_free(ctx); SSL_SESSION_free(sess); return 0; }
+    } else {
+        ctx = mfl_ssl_ctx();
+        if (!ctx) { SSL_SESSION_free(sess); return 0; }
+        SSL_CTX_up_ref(ctx);
+    }
+    SSL* ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);
+    if (!ssl) { SSL_SESSION_free(sess); return 0; }
+    SSL_set_fd(ssl, (int)fd);
+    SSL_set_tlsext_host_name(ssl, host);
+    SSL_set1_host(ssl, host);
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    SSL_set_session(ssl, sess);
+    SSL_SESSION_free(sess);
+    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    mfl_conn_tls_register();
+    int64_t hd = mfl_tls_slot_alloc(ssl);
+    if (hd == 0) { mfl_tls_hangup(ssl); return 0; }
+    return hd;
 }
 
 /* tls_server_ctx/tls_accept: server-side TLS termination — serve_tls in
@@ -10213,6 +10637,15 @@ func (g *cgen) program(p *Program) (string, error) {
 			out.WriteString(zlibRuntime)
 			out.WriteByte('\n')
 		}
+		if g.usesImage {
+			stb, err := imageStbC()
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(stb)
+			out.WriteString(imageRuntime)
+			out.WriteByte('\n')
+		}
 	}
 	// foreign (extern) declarations. With a header, its prototypes + C structs are
 	// in scope. Without one, emit C struct typedefs and function prototypes from
@@ -10943,6 +11376,8 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_sock_read", "mfl_sock_read_result", []string{"data", "err"}, false, true
 	case "dial_timeout":
 		return "mfl_dial_timeout", "mfl_dial_timeout_result", []string{"fd", "err"}, false, true
+	case "listen_on_err":
+		return "mfl_listen_on_err", "mfl_listen_on_err_result", []string{"fd", "err"}, false, true
 	case "udp_recvfrom":
 		return "mfl_udp_recvfrom", "mfl_udp_result", []string{"data", "addr", "port"}, false, true
 	case "rsa_generate":
@@ -11169,7 +11604,7 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				// a socket program may use nothing else: wasm/windows emit the
 				// net runtime only on demand
 				switch call.Callee {
-				case "sock_read", "dial_timeout", "udp_recvfrom":
+				case "sock_read", "dial_timeout", "listen_on_err", "udp_recvfrom":
 					g.usesNet = true
 				}
 				args := make([]string, len(call.Args))
@@ -11551,6 +11986,15 @@ func (g *cgen) goStmt(st *GoStmt) error {
 			continue
 		}
 		fmt.Fprintf(&g.buf, "        { %s* _ce = (%s*)s->a%d.env;\n", ops.env, ops.env, i)
+		// #883: a captured variable's box is shared by every closure made in a
+		// loop; freeze/thaw through it would race between spawns. Give THIS
+		// spawn a private box before freezing.
+		for _, so := range ops.strs {
+			fmt.Fprintf(&g.buf, "          { __typeof__(_ce->f%d) _nb = malloc(sizeof(*_nb)); *_nb = *_ce->f%d; _ce->f%d = _nb; }\n", so.ci, so.ci, so.ci)
+		}
+		for _, j := range ops.js {
+			fmt.Fprintf(&g.buf, "          { __typeof__(_ce->f%d) _nb = malloc(sizeof(*_nb)); *_nb = *_ce->f%d; _ce->f%d = _nb; }\n", j.ci, j.ci, j.ci)
+		}
 		for _, so := range ops.strs {
 			fmt.Fprintf(&g.buf, "          mfl_freeze_strs(%d, (int[]){%s}, _ce->f%d);\n", len(so.offs), strings.Join(so.offs, ", "), so.ci)
 		}
@@ -12983,6 +13427,33 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "crc32":
 		g.usesZlib = true
 		return fmt.Sprintf("mfl_zlib_crc32(%s)", args[0]), nil
+	case "image_decode":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_decode(%s)", args[0]), nil
+	case "image_free":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_free(%s)", args[0]), nil
+	case "image_width":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_width(%s)", args[0]), nil
+	case "image_height":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_height(%s)", args[0]), nil
+	case "image_channels":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_channels(%s)", args[0]), nil
+	case "image_pixels":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_pixels(%s)", args[0]), nil
+	case "image_resize":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_resize(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "image_encode":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_encode(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "image_diff":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_diff(%s, %s)", args[0], args[1]), nil
 	case "rand_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_rand(%s)", args[0]), nil
@@ -13504,6 +13975,18 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_is_symlink(%s)", args[0]), nil
 	case "fsync":
 		return fmt.Sprintf("mfl_fsync(%s)", args[0]), nil
+	case "proc_spawn":
+		return fmt.Sprintf("mfl_proc_spawn(%s)", args[0]), nil
+	case "proc_write":
+		return fmt.Sprintf("mfl_proc_write(%s, %s)", args[0], args[1]), nil
+	case "proc_close_stdin":
+		return fmt.Sprintf("mfl_proc_close_stdin(%s)", args[0]), nil
+	case "proc_read_line":
+		return fmt.Sprintf("mfl_proc_read_line(%s)", args[0]), nil
+	case "proc_kill":
+		return fmt.Sprintf("mfl_proc_kill(%s)", args[0]), nil
+	case "proc_wait":
+		return fmt.Sprintf("mfl_proc_wait(%s)", args[0]), nil
 	case "https_get":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_https_get(%s)", args[0]), nil
@@ -13555,6 +14038,21 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "tls_client_fd":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_client_fd(%s, %s)", args[0], args[1]), nil
+	case "tls_client_fd_ca":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_client_fd_ca(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "tls_client_fd_pin":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_client_fd_pin(%s, %s)", args[0], args[1]), nil
+	case "tls_session_get":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_session_get(%s)", args[0]), nil
+	case "tls_session_reused":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_session_reused(%s)", args[0]), nil
+	case "tls_client_fd_resume":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_client_fd_resume(%s, %s, %s, %s)", args[0], args[1], args[2], args[3]), nil
 	case "tls_server_ctx":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_server_ctx(%s, %s)", args[0], args[1]), nil
